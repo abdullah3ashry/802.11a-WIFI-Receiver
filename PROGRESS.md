@@ -4,8 +4,9 @@
 >
 > **Working Rules Agreed with User:**
 > 1. **Learning-first alternating workflow:** Never dump the whole project at once. Alternate small pieces: explain -> one side writes a small piece -> other side writes the next piece -> run unit tests together.
-> 2. **Always maintain three documents after every step:**
+> 2. **Always maintain four documents as modules/milestones progress:**
 >    - `PROGRESS.md` (this file — current state, completed work, active task, next steps).
+>    - `README.md` (GitHub repository front page — project overview, file tree, milestone status table, and run instructions).
 >    - `docs/learning_guide.md` (for the student — extreme detail in plain language + math + code intuition explaining *what*, *how*, and *why*).
 >    - `docs/project_report.md` (for formal CIE 478 submission — academic/engineering documentation of architecture, module I/O, equations, test setup, expected vs. actual results, limitations, fixed-point analysis, and Engineering Decision Matrix).
 
@@ -32,6 +33,8 @@
 |---|---|---|
 | `CIE_478_Project_Fall_2026.pdf` | Reference | Official CIE 478 project specification (20 marks + 2 bonus marks for AGC) |
 | `802.11a.pdf` | Reference | IEEE Std 802.11a-1999 supplement (Clause 17 OFDM PHY + Annex G reference tables) |
+| `.gitignore` | Done | Excludes `.venv/`, Python bytecode, pytest caches, and IDE/OS artifacts |
+| `README.md` | Active | GitHub landing page (9-stage architecture diagram, 802.11a parameters, milestone status, setup) |
 | `requirements.txt` | Done | Python package dependencies (`numpy`, `scipy`, `matplotlib`, `pytest`) |
 | `pyproject.toml` | Done | Configures `pytest` (`pythonpath = ["src"]`, `testpaths = ["tests"]`) |
 | `src/ofdm/__init__.py` | Done | Package marker |

@@ -1,32 +1,129 @@
 # CIE 478 — Synchronized IEEE 802.11a OFDM Receiver
 
-Design, simulation, and fixed-point evaluation of a synchronized IEEE 802.11a-1999 OFDM baseband transceiver in Python (**CIE 478 — Advanced Wireless Communication**, Fall 2026).
+Design, algorithm verification, system-level BER evaluation, and fixed-point (`Qm.n`) implementation of a synchronized **IEEE Std 802.11a-1999** OFDM complex baseband receiver in Python (**CIE 478 — Advanced Wireless Communication Systems**, Fall 2026).
 
-## Project Structure
+---
+
+## 1. Overview & Objectives
+
+Practical wireless OFDM receivers do not observe frame-aligned, frequency-locked symbols—they receive a continuous stream of noisy, multipath-distorted baseband I/Q samples subject to unknown arrival time, Carrier Frequency Offset (CFO), and channel dispersion.
+
+This project builds and evaluates a complete IEEE 802.11a baseband simulation and receiver chain across three phases:
+
+1. **Phase I — Independent Algorithm Development & Unit Testing:** Modular design and controlled verification of packet detection, coarse/fine CFO estimation, packet & symbol timing synchronization, channel estimation/equalization, and Viterbi data recovery against known ground truth.
+2. **Phase II — Full Receiver Integration & System-Level Evaluation:** End-to-end 9-stage receiver integration evaluated under combined timing offsets, CFO, multipath fading, and AWGN (BER vs. SNR with statistical confidence bounds).
+3. **Phase III — Fixed-Point Implementation & Hardware Trade-Off Analysis:** Quantization (`Qm.n`) of input samples, correlators/accumulators, phase estimators, and NCOs, analyzing word-length/saturation/rounding effects alongside an **Engineering Decision Matrix**.
+
+---
+
+## 2. Transceiver & 9-Stage Receiver Architecture
+
+```mermaid
+flowchart LR
+    subgraph TX["802.11a Transmitter & Channel"]
+        A["PLCP Frame Generator (STF + LTF + SIGNAL + DATA)"] --> B["Channel Impairments (Timing Offset, CFO, Multipath, AWGN)"]
+    end
+
+    subgraph RX["Synchronized 9-Stage OFDM Receiver"]
+        C["0. Optional AGC"] --> D["1. STF Packet Detection"]
+        D --> E["2. STF Coarse CFO Est. & Comp."]
+        E --> F["3. LTF Packet Timing Acquisition"]
+        F --> G["4. LTF Fine CFO Est. & Comp."]
+        G --> H["5. CP Symbol Timing"]
+        H --> I["6. CP Removal & 64-pt FFT"]
+        I --> J["7. LTF Channel Est. H[k]"]
+        J --> K["8. Freq-Domain Equalization & Pilot Tracking"]
+        K --> L["9. Demapping, Deinterleaving, Viterbi & Descrambling"]
+    end
+
+    B --> C
+```
+
+### IEEE 802.11a PLCP Frame Structure ($f_s = 20\text{ MHz}$)
+
+```text
+|<-------- STF -------->|<---------- LTF ---------->|<-- SIGNAL -->|<--- DATA 1 --->| ...
+|  10 x 16 = 160 samp   |  GI2 (32) + T1 (64) + T2  | CP(16)+64=80 | CP(16)+64=80   | ...
+|        8.0 us         |      160 samp (8.0 us)    |    4.0 us    |     4.0 us     |
+|<----------- PLCP Preamble (320 samp / 16.0 us) -->|
+```
+
+---
+
+## 3. IEEE 802.11a Baseband System Parameters
+
+| Parameter | Symbol | Value | Duration | IEEE 802.11a Reference |
+|---|---|---|---|---|
+| Baseband sampling rate | $f_s$ | $20\text{ MHz}$ | $T_s = 50\text{ ns}$ | Clause 17.3.2.5 |
+| FFT / IFFT size | $N_{\text{FFT}}$ | $64\text{ samples}$ | $T_{\text{FFT}} = 3.2\ \mu\text{s}$ | Table 79 |
+| Subcarrier spacing | $\Delta F$ | $312.5\text{ kHz}$ | $1 / T_{\text{FFT}}$ | Table 79 |
+| Active subcarriers | $N_{\text{ST}}$ | $52$ ($48\text{ data} + 4\text{ pilot}$) | $k \in [-26, -1] \cup [1, 26]$ | Table 79 |
+| Pilot subcarriers | — | $4$ | $k \in \{-21, -7, +7, +21\}$ | Clause 17.3.5.8 |
+| Normal Cyclic Prefix | $N_{\text{CP}}$ | $16\text{ samples}$ | $T_{\text{GI}} = 0.8\ \mu\text{s}$ | Table 79 |
+| OFDM symbol (SIGNAL / DATA) | $N_{\text{SYM}}$ | $80\text{ samples}$ | $T_{\text{SYM}} = 4.0\ \mu\text{s}$ | Table 79 |
+| Short Training Field (STF) | $10 \times 16$ | $160\text{ samples}$ | $T_{\text{SHORT}} = 8.0\ \mu\text{s}$ | Clause 17.3.3 |
+| Long Training Field (LTF) | $32 + 2 \times 64$ | $160\text{ samples}$ | $T_{\text{LONG}} = 8.0\ \mu\text{s}$ | Clause 17.3.3 |
+
+---
+
+## 4. Implementation Roadmap & Current Status
+
+| Milestone | Scope | Verification Target | Status |
+|---|---|---|---|
+| **M1 — Packet Generator & Channel** | `constants.py`, `preamble.py`, `channel.py`, `SIGNAL`/`DATA` TX | IEEE 802.11a Annex G Tables G.3 (STF), G.6 (LTF), G.24 (Frame) | **In Progress** (STF & LTF verified: `3/3 passed`) |
+| **M2 — Sync Front-End** | STF packet detection, Coarse CFO ($\pm 625\text{ kHz}$), optional AGC | False-alarm / missed-detection tests, CFO wrap-around & AWGN accuracy | Planned |
+| **M3 — Fine Sync & Timing** | LTF cross-correlation timing, Fine CFO ($\pm 156.25\text{ kHz}$), CP symbol timing | Sample-accurate boundary detection & multipath FFT window analysis | Planned |
+| **M4 — Channel Est. & Decoding** | LTF $\widehat{H}[k]$, ZF/MMSE equalization, pilot tracking, Viterbi & descrambler | Multipath constellation recovery & error-free bit decoding | Planned |
+| **M5 — System Integration (Phase II)** | End-to-end 9-stage chain & 7 system-level impairment tests | BER vs. SNR curves + 95% confidence upper bounds | Planned |
+| **M6 — Fixed-Point (`Qm.n`) (Phase III)** | Quantized datapath, correlators, phase est., and NCO | Fixed- vs. floating-point BER & resource/precision trade-offs | Planned |
+| **M7 — Decision Matrix & Final Report** | Weighted Engineering Decision Matrix & final report polish | Formal CIE 478 report submission | Planned |
+
+---
+
+## 5. Repository Structure & Documentation
 
 ```text
 ├── src/ofdm/
-│   ├── constants.py          # IEEE 802.11a timing/FFT parameters, STF/LTF subcarriers, IFFT bin mapping
-│   └── preamble.py           # Short Training Field (STF), Long Training Field (LTF), and PLCP preamble generator
+│   ├── __init__.py
+│   ├── constants.py          # 802.11a timing/FFT parameters, STF/LTF frequency sequences, IFFT bin mapper
+│   └── preamble.py           # generate_stf(), generate_ltf(), and generate_preamble()
 ├── tests/
-│   └── test_preamble.py      # Unit tests verified against IEEE Std 802.11a-1999 Annex G (Tables G.3 & G.6)
+│   └── test_preamble.py      # Unit tests verified against IEEE 802.11a-1999 Annex G (Tables G.3 & G.6)
 ├── docs/
-│   ├── learning_guide.md     # Detailed mathematical and intuitive walkthrough of each transceiver block
-│   └── project_report.md     # Technical report documenting architecture, verification, and design decisions
-├── PROGRESS.md               # Milestone roadmap and current implementation status
+│   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
+│   └── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
+├── PROGRESS.md               # Granular session state, checklist, and next implementation steps
 ├── CIE_478_Project_Fall_2026.pdf
 ├── 802.11a.pdf
-├── pyproject.toml
-└── requirements.txt
+├── pyproject.toml            # Pytest configuration (pythonpath = ["src"])
+└── requirements.txt          # numpy, scipy, matplotlib, pytest
 ```
 
-## Setup & Running Tests
+- **[docs/project_report.md](docs/project_report.md)** — Formal technical documentation (equations, module interfaces, verification tables, and analysis).
+- **[docs/learning_guide.md](docs/learning_guide.md)** — Detailed conceptual and mathematical intuition behind every algorithm and design choice.
+- **[PROGRESS.md](PROGRESS.md)** — Live development tracker and milestone breakdown.
 
-Create and activate a Python virtual environment, install dependencies, and run the `pytest` suite:
+---
+
+## 6. Setup & Running Tests
+
+### Prerequisites
+- Python 3.10+ (tested with Python 3.12)
+
+### Installation (Windows PowerShell)
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+```
+
+### Run Unit Tests
+
+```powershell
+# Run the full test suite
 pytest -v
+
+# Or invoke directly from the virtual environment without activating
+.\.venv\Scripts\pytest.exe -v
 ```
