@@ -105,3 +105,225 @@ Before testing a receiver, we need a trustworthy signal generator whose ground t
   4. `ltf = np.concatenate([gi2, t_ltf_64, t_ltf_64])`: Glues `[32-sample GI2 | 64-sample T1 | 64-sample T2]` into the 160-sample LTF ($8.0\ \mu\text{s}$). *(Python/NumPy note: `np.concatenate` takes a **single list** `[...]` of arrays as its first argument; without `[...]`, NumPy mistakes the second array for the `axis` integer parameter!)*
   5. Returns both `ltf` (transmitted in the packet) and `t_ltf_64` (kept by the receiver as the 64-sample matched-filter "stencil" for Task 3).
 - **Verification:** Checked in `tests/test_preamble.py` against IEEE Std 802.11a-1999 Annex G, Table G.6 (samples 32..35 = `[0.156+0.000j, -0.005-0.120j, 0.040-0.111j, 0.097+0.083j]`) — **PASSED**.
+
+### 1.4 `src/ofdm/channel.py` — Simulating Real-World Wireless Channel Impairments
+Before we build any receiver blocks, we need a controllable "virtual air" (`channel.py`) so we can inject exact, known impairments and test each receiver algorithm independently against ground truth.
+
+- **Physical order of impairments from antenna to baseband ADC:**
+  1. **Multipath propagation (`apply_multipath`):** Radio waves bounce off walls and arrive as delayed, attenuated echoes before reaching the receiver antenna.
+  2. **Unknown arrival time (`apply_timing_offset`):** The receiver turns on before the packet arrives, so the stream starts with idle samples (which become pure noise once AWGN is added) before sample 0 of the STF appears.
+  3. **Carrier Frequency Offset (`apply_cfo`):** Because the transmitter and receiver local oscillators never oscillate at *exactly* the same $5\text{ GHz}$ frequency, down-conversion leaves a small residual frequency difference $\Delta f$.
+  4. **Thermal Noise (`apply_awgn`):** Receiver front-end electronics add complex white Gaussian noise across the **entire** continuous stream (both idle leading samples and active packet samples).
+- **Why does order matter?**
+  - Adding `apply_timing_offset` **before** `apply_awgn` ensures the leading idle samples contain realistic receiver noise rather than unnatural exact zeros (otherwise a naive energy detector could cheat by spotting any non-zero sample!).
+  - Passing `signal_power` explicitly to `apply_awgn` prevents the idle zeros from diluting the measured packet power and artificially shrinking the noise floor.
+
+#### `apply_timing_offset(signal, leading_zeros=0, trailing_zeros=0)` *(Implemented & Verified)*
+- Prepends `leading_zeros` and appends `trailing_zeros` complex zeros (`0.0 + 0.0j`) around the packet, shifting the true packet start index from `0` to `leading_zeros`.
+- Raises `ValueError` if either pad count is negative.
+
+#### `apply_cfo(signal, cfo_hz, fs=FS)` *(Implemented & Verified)*
+- **Where does CFO come from in hardware?** A typical crystal oscillator has a tolerance of $\pm 20\text{ ppm}$ (parts per million). At $5.2\text{ GHz}$, a $\pm 20\text{ ppm}$ mismatch between TX and RX crystals creates up to:
+  $$|\Delta f| \approx 40 \times 10^{-6} \times 5.2\text{ GHz} = 208\text{ kHz}$$
+  — which is a large fraction of the $312.5\text{ kHz}$ subcarrier spacing! Without CFO correction, subcarriers lose orthogonality and bleed into one another (**Inter-Carrier Interference, ICI**).
+- **Exact baseband equation (CIE 478 Section 4.2 sign convention):**
+  $$r[n] = s[n] \, e^{j 2\pi \Delta f n / f_s}, \quad n = 0, 1, \dots, N-1$$
+  - Each sample $n$ is rotated in phase by $\theta[n] = 2\pi \Delta f \frac{n}{f_s}$ radians.
+  - Because $|e^{j\theta[n]}| = 1$, CFO does **not** change sample amplitudes (`|r[n]| == |s[n]|`)—it spins the I/Q constellation continuously in time.
+  - A positive `cfo_hz` ($\Delta f > 0$) spins counter-clockwise; applying `-cfo_hz` spins clockwise by the exact same rate, ideally canceling the offset.
+- **Line-by-line code walkthrough:**
+  ```python
+  sig = np.asarray(signal, dtype=np.complex128)
+  n = np.arange(len(sig), dtype=np.float64)
+  phasor = np.exp(1j * 2.0 * np.pi * cfo_hz * n / fs)
+  return sig * phasor
+  ```
+  - Checking with STF delayed autocorrelation ($N=16$): $r[n+16]r^*[n] = |s[n]|^2 e^{j 2\pi \Delta f \cdot 16 / f_s}$, so `np.angle(sum)` recovers the exact signed $\Delta f$!
+
+#### `apply_multipath()` & `apply_awgn()` *(Implemented & Verified)*
+1. **`apply_multipath(signal, channel_taps)`:**
+   - Models the indoor radio channel as a discrete-time FIR filter $h = [h_0, h_1, \dots, h_{K-1}]$ where tap index $m$ represents an echo arriving $m \cdot T_s = m \cdot 50\text{ ns}$ later with complex gain $h_m$.
+   - Use **linear convolution** (`np.convolve(sig, h, mode="full")`) so the output has length `len(sig) + len(h) - 1` and preserves the trailing delay-spread tail. Guard against empty `channel_taps` with `ValueError`.
+2. **`apply_awgn(signal, snr_db, rng=None, signal_power=None)`:**
+   - Given target $\text{SNR}_{\text{dB}}$, convert to linear ratio $\gamma = 10^{\text{SNR}_{\text{dB}}/10}$ and compute total complex noise variance $\sigma_w^2 = P_{\text{sig}} / \gamma$.
+   - Because a complex noise sample $w[n] = w_I[n] + j w_Q[n]$ splits its power **equally** between the In-phase ($I$) and Quadrature ($Q$) branches ($\mathbb{E}[|w[n]|^2] = \mathbb{E}[w_I^2] + \mathbb{E}[w_Q^2] = \sigma_w^2$), each real Gaussian component must have standard deviation:
+     $$\sigma = \sqrt{\frac{\sigma_w^2}{2}}$$
+   - Always accept an optional `np.random.Generator` (`rng`) so tests and BER simulations are 100% reproducible, and use `signal_power` when the signal contains leading/trailing zero padding!
+- **Verification:** All 4 channel unit tests in `tests/test_channel.py` (`apply_timing_offset`, `apply_cfo`, `apply_multipath`, `apply_awgn`) — **PASSED (`4/4`)**.
+
+### 1.5 `src/ofdm/coding.py` — `SIGNAL` Header, Scrambler, Convolutional Coding & Interleaving
+
+Think of an IEEE 802.11a packet on the air as four back-to-back sections:
+
+```text
+[  STF  |  LTF  |  SIGNAL (1 OFDM sym)  |  DATA (N_SYM OFDM syms)  ]
+  sync    ch est     "shipping label"           actual payload
+```
+
+Before jumping into the functions, here is how those four sections differ:
+
+| Frame Section | Scrambled? | Coded (FEC)? | Modulation |
+|---|---|---|---|
+| **STF** ($160$ samples, $8\ \mu\text{s}$) | No | No (fixed training waveform) | Fixed 12 subcarriers |
+| **LTF** ($160$ samples, $8\ \mu\text{s}$) | No | No (fixed training waveform) | Fixed 52 subcarriers |
+| **SIGNAL** ($80$ samples, $4\ \mu\text{s}$) | **No** | Yes ($R = 1/2$, unpunctured) | Always **BPSK** |
+| **DATA** ($N_{\text{SYM}} \times 80$ samples) | **Yes** | Yes ($R = 1/2, 2/3,$ or $3/4$) | BPSK / QPSK / 16-QAM / 64-QAM |
+
+#### How the Receiver Decodes Each Section on Its Own (and Why `SIGNAL` and `DATA` Can Use Different Modulations)
+Each section unlocks the exact information needed for the next section, like unlocking doors in order:
+1. **STF alone** (time domain only): detects packet arrival, sets AGC gain, and estimates/fixes **coarse CFO**.
+2. **LTF alone** (time + frequency domain): finds the **exact 1-sample packet boundary**, estimates/fixes **fine residual CFO**, and measures the **channel estimate $\widehat{H}[k] = Y[k]/L_k$** on all 52 active subcarriers.
+3. **SIGNAL alone** (1 OFDM symbol = 24 uncoded bits): removes CP $\rightarrow$ 64-pt FFT $\rightarrow$ equalizes with $\widehat{H}[k]$ $\rightarrow$ BPSK demaps $\rightarrow$ deinterleaves $\rightarrow$ **Viterbi-decodes just this 1 symbol**. Because `SIGNAL` ends with 6 zero tail bits, Viterbi terminates cleanly right there and hands you `RATE` and `LENGTH` immediately.
+4. **DATA** ($N_{\text{SYM}}$ OFDM symbols): now knowing `RATE` and `LENGTH`, the receiver knows which constellation to demap, which depuncturing pattern to use, and how many symbols to collect before Viterbi-decoding and descrambling.
+
+How can `SIGNAL` use BPSK $R=1/2$ while `DATA` uses, say, 16-QAM $R=3/4$ in the very same packet? Because **every OFDM symbol has the exact same 80-sample ($4.0\ \mu\text{s}$) time-domain shape** (48 data subcarriers + 4 pilots $\rightarrow$ 64-pt IFFT $\rightarrow$ 16-sample CP) and the **exact same average transmit power** (normalized by $K_{\text{MOD}}$). The transmitter simply builds the 80-sample `SIGNAL` symbol and the $N_{\text{SYM}} \times 80$-sample `DATA` symbols separately and concatenates them in time.
+
+---
+
+#### 1. `build_signal_bits(rate_mbps, length_bytes)` *(Implemented & Verified)*
+When the receiver finishes `STF` + `LTF`, it has timing, CFO, and $\widehat{H}[k]$—but it still doesn't know what modulation/rate the payload uses or how many bytes long it is. `SIGNAL` is a universal 24-bit "shipping label" sent unscrambled at the most robust mode (BPSK $R=1/2 \rightarrow 48$ coded bits $\rightarrow$ 1 OFDM symbol):
+
+| Bits | Field | Why It Exists |
+|---|---|---|
+| `0..3` | `RATE` (`R1..R4`) | 4-bit code identifying the payload's modulation and coding rate (IEEE Table 80). |
+| `4` | `Reserved` | Fixed to `0` (reserved for future extensions). |
+| `5..16` | `LENGTH` | 12-bit payload size in octets (`1..4095`), **LSB first** so serial hardware can shift bits directly into a counter. |
+| `17` | `Parity` | **Even parity** over `bits[0:17]` (`sum(bits[:17]) % 2`). If decoded `SIGNAL` fails parity (or shows an invalid `RATE`), the receiver immediately rejects a corrupted header. |
+| `18..23` | `SIGNAL TAIL` | **6 literal zeros.** Forces the $K=7$ convolutional encoder back to state `000000` at the end of `SIGNAL` so Viterbi can decode `SIGNAL` immediately before `DATA` arrives. |
+
+---
+
+#### 2. `scramble(bits, init_state=0b1011101)` *(Implemented & Verified)*
+- **Why scramble `DATA`?** Raw payloads often contain long runs of identical `0`s or `1`s (empty buffers, padding, headers). Feeding identical bits across many OFDM subcarriers makes them line up in phase inside the IFFT, creating huge time-domain amplitude spikes (**high PAPR** — Peak-to-Average Power Ratio) that clip power amplifiers and cause spectral regrowth. Scrambling whitens the bit stream into balanced, pseudo-random `0`/`1` transitions.
+- **What does the equation $S(x) = x^7 + x^4 + 1$ represent?**
+  It is a polynomial over **$\text{GF}(2)$** (binary arithmetic where $+$ means XOR $\oplus$, and $+1 \equiv -1$). In digital hardware, **$x^k$ means "a delay of $k$ clock cycles"**—that is, flip-flop stage $X_k$ of a shift register:
+  - $x^7 \rightarrow$ stage $X_7$ (`reg[0]`, 7 cycles old)
+  - $x^4 \rightarrow$ stage $X_4$ (`reg[3]`, 4 cycles old)
+  - $1 = x^0 \rightarrow$ the new feedback **keystream bit** `ks` computed right now
+
+  Setting $x^7 + x^4 + 1 = 0 \pmod 2$ gives **`ks = X7 ^ X4`**, which is literally the hardware circuit diagram:
+  ```text
+        ┌──────────────────────────────────────────┐
+        │                                          │
+        ▼                                         (⊕) ──► ks ──► (⊕) ──► scrambled_bit
+    ┌──────┬──────┬──────┬──────┬──────┬──────┬──────┐            ▲
+    │  X1  │  X2  │  X3  │  X4  │  X5  │  X6  │  X7  │         raw_bit
+    └──────┴──────┴──────┴──────┴──────┴──────┴──────┘
+                            │                    │
+                            └────────────────────┘
+                                 (taps at 4 & 7)
+  ```
+- **Why only $X_7$ and $X_4$, what is the 127 period, and what does `init_state` do?**
+  - A 7-bit register has $2^7 = 128$ possible bit patterns. Pattern `0000000` is a **dead trap** ($0 \oplus 0 = 0$ forever), leaving **$2^7 - 1 = 127$** usable non-zero states.
+  - Not all tap combinations visit all 127 states—arbitrary polynomials can split into tiny 7- or 21-bit loops. **$x^7 + x^4 + 1$ is a *primitive polynomial* of degree 7 over $\text{GF}(2)$**, mathematically guaranteed to walk through **every single one of the 127 non-zero states in one cycle** (a Maximum-Length Sequence / m-sequence) before repeating. IEEE chose this particular primitive polynomial because it is a **trinomial** requiring only two taps (a single 2-input XOR gate).
+  - **`init_state`** (`1..127`) simply picks **where on that 127-step circular wheel** the transmitter starts for this packet. (Annex G fixes `init_state = 0b1011101 = 93` for deterministic test vectors.)
+- **What are keystream bits, and why is `scramble()` self-inverse?**
+  - The **keystream** $k[0], k[1], \dots$ is the raw sequence of `ks` bits produced by the LFSR before touching any data—a deterministic flip mask (`0` keeps `raw[i]`, `1` flips `raw[i]`).
+  - Because the feedback `reg = reg[1:] + [ks]` depends **only** on `init_state` and **never** on the input `bit`, this is an **additive (frame-synchronous) scrambler**:
+    $$c[i] = b[i] \oplus k[i] \implies c[i] \oplus k[i] = (b[i] \oplus k[i]) \oplus k[i] = b[i]$$
+    Calling `scramble()` a second time with the same seed recovers the original bits with **zero error propagation** (one channel bit error flips only one descrambled bit).
+
+---
+
+#### 3. `prepare_data_bits(psdu_bytes, rate_mbps, scrambler_seed=0b1011101)` *(Implemented & Verified)*
+`SERVICE`, `PSDU`, `TAIL`, and `PAD` are **all part of `DATA`** (not `SIGNAL`), packed in one continuous bit array:
+
+```text
+Index:  0        15 16                   16+8L-1   16+8L   16+8L+5  16+8L+6     N_DATA-1
+       ┌───────────┬─────────────────────────────┬────────────────┬─────────────────────┐
+       │  SERVICE  │            PSDU             │      TAIL      │         PAD         │
+       │  (16 b)   │     (8*LENGTH bits)         │    (6 bits)    │     (N_PAD bits)    │
+       └───────────┴─────────────────────────────┴────────────────┴─────────────────────┘
+         scrambled            scrambled             forced to 0          scrambled
+        (exposes seed)     (your real data!)       (flushes FEC)     (fills last symbol)
+```
+
+- **Why each field exists:**
+  1. **`SERVICE` (16 zero bits):** The first 7 zeros get XORed with `k[0..6]`, giving $0 \oplus k[i] = k[i]$—which **directly exposes the first 7 keystream bits** so the receiver can reconstruct the transmitter's LFSR state and sync its descrambler! (Bits `7..15` are reserved zeros.)
+  2. **`PSDU` ($8 \cdot \text{LENGTH}$ bits):** Your payload octets unpacked LSB-first per byte.
+  3. **`TAIL` (6 zero bits):** Flushes the $K=7$ convolutional encoder's 6-bit shift register back to `000000` right after the payload.
+  4. **`PAD` ($N_{\text{PAD}}$ zero bits before scrambling):** Fills out the remaining slots so the transmission uses an exact integer number of OFDM symbols.
+- **What every symbol in the framing equations means:**
+  - $N_{\text{CBPS}} = 48 \cdot N_{\text{BPSC}}$: coded bits per OFDM symbol ($48$ data subcarriers $\times$ bits/subcarrier $N_{\text{BPSC}} \in \{1, 2, 4, 6\}$).
+  - $N_{\text{DBPS}} = N_{\text{CBPS}} \cdot R$: uncoded **Data Bits Per Symbol** after accounting for coding rate $R \in \{1/2, 2/3, 3/4\}$.
+  - $N_{\text{SYM}} = \left\lceil \frac{16 + 8 \cdot \text{LENGTH} + 6}{N_{\text{DBPS}}} \right\rceil$: rounds the mandatory bits (`16` SERVICE + `8*LENGTH` PSDU + `6` TAIL) **up** to whole OFDM symbols (since you cannot transmit a fraction of an OFDM symbol).
+  - $N_{\text{DATA}} = N_{\text{SYM}} \cdot N_{\text{DBPS}}$ and $N_{\text{PAD}} = N_{\text{DATA}} - (16 + 8\cdot\text{LENGTH} + 6)$: appends $N_{\text{PAD}}$ zeros **before** scrambling so the leftover filler slots become random-looking `0`/`1` bits (keeping normal power and low PAPR on the last symbol).
+- **One continuous scramble, zero lost data, and how the receiver splits the fields:**
+  - We run `scramble()` **once** continuously across `[SERVICE | PSDU | TAIL | PAD]` (never resetting the LFSR between fields) so the receiver's descrambler can lock onto `SERVICE[0..6]` and tick straight into `PSDU`.
+  - Scrambling is strictly 1-to-1 (`scrambled[i] = raw[i] ^ k[i]`)—bits never shift or mix across indices. So overwriting **only** `scrambled[16+8*LENGTH : 16+8*LENGTH+6] = 0` after scrambling touches **zero** payload bits (it only resets the 6 dummy `TAIL` flush bits right *after* `PSDU` per Clause 17.3.5.2).
+  - At the receiver, `SIGNAL` already gave `LENGTH` and `RATE`, so the receiver splits the Viterbi-decoded `rx_bits` purely by **exact index counting**: `rx_bits[0:16]` is `SERVICE`, `rx_bits[16 : 16+8*LENGTH]` is `PSDU`, `rx_bits[16+8*LENGTH : +6]` is `TAIL` (discarded), and the rest is `PAD` (discarded).
+
+##### Worked Example (Annex G: $36\text{ Mbit/s}$, $100$-byte PSDU)
+1. **Rate parameters (Table 78):** $36\text{ Mbit/s}$ uses **16-QAM** ($N_{\text{BPSC}} = 4$) and $R = 3/4$:
+   $$N_{\text{CBPS}} = 48 \times 4 = 192\text{ coded bits/sym}, \qquad N_{\text{DBPS}} = 192 \times \frac{3}{4} = 144\text{ data bits/sym}$$
+   *(Check: $144\text{ bits} / 4\ \mu\text{s} = 36\text{ Mbit/s}$.)*
+2. **Mandatory bits:** $16\text{ (SERVICE)} + 8 \times 100\text{ (PSDU)} + 6\text{ (TAIL)} = 822$ bits.
+3. **OFDM symbols (`Eq. 11`):** $N_{\text{SYM}} = \lceil 822 / 144 \rceil = \lceil 5.7083\dots \rceil = \mathbf{6}$ symbols (5 symbols hold only $720 < 822$ bits).
+4. **Total bits & padding (`Eqs. 12–13`):** $N_{\text{DATA}} = 6 \times 144 = \mathbf{864}$ bits $\implies N_{\text{PAD}} = 864 - 822 = \mathbf{42}$ pad bits.
+5. **Buffer layout:** `raw[0:16]` = `0` (`SERVICE`), `raw[16:816]` = 100 PSDU bytes LSB-first, `raw[816:822]` = `0` (`TAIL`), `raw[822:864]` = `0` (`PAD`). Scramble all 864 bits in one pass, then set `scrambled[816:822] = 0`. Downstream, `convolutional_encode(..., "3/4")` maps $864 \xrightarrow{\times 4/3} 1152 = 6 \times 192$ coded bits—an exact multiple of $N_{\text{CBPS}}$.
+
+---
+
+#### 4. `convolutional_encode(bits, coding_rate="1/2")` *(Implemented & Verified)*
+- **Why we use it:** Noise and multipath fades flip received bits. Convolutional coding adds structured memory across consecutive bits so the receiver's **Viterbi decoder** can trace the most likely path and correct isolated errors.
+- **How the $K=7$, $R=1/2$ mother encoder works (Clause 17.3.5.5, Fig. 114):**
+  - Constraint length $K = 7$ means each output pair $(A, B)$ depends on the current input bit `b` **plus the 6 previous input bits** stored in `reg = [0, 0, 0, 0, 0, 0]` (that's why `TAIL` is 6 zeros!).
+  - Generator polynomials (in octal):
+    - $g_0 = 133_8 = [1, 0, 1, 1, 0, 1, 1] \rightarrow$ output bit $A$
+    - $g_1 = 171_8 = [1, 1, 1, 1, 0, 0, 1] \rightarrow$ output bit $B$
+  - For each bit `b`: `window = [b] + reg`, compute `a = sum(window * g0) % 2` and `b_out = sum(window * g1) % 2`, emit `[a, b_out]`, then shift `reg = [b] + reg[:-1]`.
+  - *Quick hand trace for `[1, 0, 1]`:* raw $R=1/2$ emits `[1, 1, 0, 1, 0, 0]` ($3\text{ in} \rightarrow 6\text{ out}$); at $R=3/4$, dropping `B1` and `A2` leaves `[1, 1, 0, 0]` ($3\text{ in} \rightarrow 4\text{ out}$).
+- **Puncturing (Figure 115):** Instead of building three separate encoders/decoders, 802.11a always runs the $R=1/2$ encoder and drops ("punctures") specific bits:
+  - `"1/2"`: keep all `[A, B]` ($2$ out per $1$ in).
+  - `"2/3"`: per 4 mother bits `[A0, B0, A1, B1]`, keep `[A0, B0, A1]` and omit `B1` ($3$ out per $2$ in; e.g., $12\text{ in} \rightarrow 24\text{ mother} \rightarrow \mathbf{18}$ punctured bits).
+  - `"3/4"`: per 6 mother bits `[A0, B0, A1, B1, A2, B2]`, keep indices `(idx % 6) in (0, 1, 2, 5)` (`[A0, B0, A1, B2]`) and omit `B1, A2` ($4$ out per $3$ in). Applying `(idx % 6) in (0, 1, 2, 5)` handles any length cleanly without risking an off-by-one trailing fallback.
+
+---
+
+#### 5. `interleave(bits, n_bpsc, n_cbps)` *(Implemented & Verified)*
+- **Why interleave?** Viterbi fixes isolated errors easily, but fails on **burst errors** when a narrowband multipath notch fades 1–2 adjacent subcarriers. Interleaving shuffles each `n_cbps`-bit OFDM symbol independently in two steps:
+  1. **First permutation (Eq. 15 — frequency spreading):**
+     $$i = \left\lfloor \frac{N_{\text{CBPS}}}{16} \right\rfloor (k \bmod 16) + \left\lfloor \frac{k}{16} \right\rfloor, \qquad \text{after1}[i] = \text{block}[k]$$
+     Spreads adjacent coded bits `k` across 16 widely separated subcarriers.
+  2. **Second permutation (Eqs. 16–17 — MSB/LSB alternation):**
+     $$s = \max\!\left(\left\lfloor \frac{N_{\text{BPSC}}}{2} \right\rfloor, 1\right), \qquad j = s \left\lfloor \frac{i}{s} \right\rfloor + \left(i + N_{\text{CBPS}} - \left\lfloor \frac{16 \cdot i}{N_{\text{CBPS}}} \right\rfloor\right) \bmod s, \qquad \text{after2}[j] = \text{after1}[i]$$
+     In 16-QAM ($s=2$) and 64-QAM ($s=3$), swaps bits inside each $s$-bit group on alternating subcarriers so coded bits alternate between high-reliability MSBs and low-reliability LSBs. (For BPSK/QPSK, $s=1$, so step 2 is a no-op.)
+- **Two implementation lessons verified during unit testing:**
+  1. **Source-to-destination direction:** `k` is the source index and `i` is the destination (`after1[i] = block[k]`, then `after2[j] = after1[i]`); swapping them implements the *deinterleaver* instead.
+  2. **Never mutate `np.asarray` in place:** When `bits` is already a `uint8` NumPy array, `np.asarray(bits, dtype=np.uint8)` returns a **view** of the caller's memory—not a copy! Writing back into `in_bits` silently corrupted the caller's buffer on subsequent calls. Always allocate a fresh `out = np.empty_like(in_bits)` and return `out`.
+- **Verification (`tests/test_coding.py`):** All **5/5** tests (`SIGNAL` Table G.7, scrambler Table G.15, `DATA` framing Tables G.16–G.17, convolutional encoder Tables G.8 & G.18 + $R=2/3$ length check, and interleaver Tables G.9 & G.21) — **PASSED (`12/12` full suite)**.
+
+---
+
+### 1.6 `src/ofdm/tx.py` — Constellation Mapping, Pilot Insertion, IFFT/CP & Full Packet Assembly
+
+Now that `coding.py` outputs coded, interleaved bit blocks, `tx.py` converts those bits into complex frequency-domain points, adds pilot tracking subcarriers, transforms each OFDM symbol to the time domain via 64-point IFFT + Cyclic Prefix, and glues the complete PPDU packet together.
+
+#### 1. `map_bits_to_symbols(bits, modulation)` — Gray Coding & Power Normalization
+- **Why Gray coding?** Adjacent points on the constellation grid differ by **only 1 bit** (e.g., along each 16-QAM axis: `00 -> -3`, `01 -> -1`, `11 -> +1`, `10 -> +3`). If channel noise pushes a received point just over a decision boundary into a neighbor, only **1 bit** flips instead of 2 or 3.
+- **Why QPSK doesn't need its own table:** QPSK is literally two independent BPSK axes (`b0` on $I$, `b1` on $Q$), so `tx.py` reuses `_BPSK_MAP = {(0,): -1.0, (1,): +1.0}` for both $I$ and $Q$.
+- **Why $K_{\text{MOD}}$?** Without scaling, 16-QAM points on $\{\pm 1, \pm 3\}$ have average power $10$, and 64-QAM points on $\{\pm 1, \pm 3, \pm 5, \pm 7\}$ have average power $42$. Multiplying by $K_{\text{MOD}} \in \{1, 1/\sqrt{2}, 1/\sqrt{10}, 1/\sqrt{42}\}$ scales **every modulation to exact unit average power $\mathbb{E}[|d|^2] = 1.0$**, so switching from BPSK (`SIGNAL`) to 16-QAM/64-QAM (`DATA`) never changes the transmitter's output power level.
+
+#### 2. `modulate_ofdm_symbol(data_syms, symbol_index)` — Pilots, 64-pt IFFT & CP
+- **Why 4 BPSK pilots at $k \in \{-21, -7, +7, +21\}$?** Even after coarse + fine CFO correction, a tiny residual frequency error or oscillator phase drift slowly spins the constellation from symbol to symbol. Placing 4 known BPSK pilots (`PILOT_BASE = [1, 1, 1, -1]`) in every symbol lets the receiver track and cancel that phase rotation on every symbol.
+- **Why multiply by `PILOT_POLARITY_SEQ` ($p_n$)?** If pilots stayed fixed forever, they would create steady periodic spectral lines and increase PAPR. Multiplying by the 127-element pseudo-binary sequence $p_n$ (`symbol_index = 0` for `SIGNAL`, `1..N_SYM` for `DATA`; notice $p_4 = -1$ flips `DATA 4`'s pilots) breaks up those spectral lines while keeping every pilot 100% known to the receiver.
+- **Pipeline:** `subcarriers_to_ifft_bins()` places the 48 data symbols + 4 pilots into bins `0..63` (leaving DC `k=0` and outer guards `0`), `np.fft.ifft()` transforms to 64 time samples, and `np.concatenate([time_64[-16:], time_64])` prepends the 16-sample Cyclic Prefix $\rightarrow$ **80 samples ($4.0\ \mu\text{s}$)**.
+
+#### 3. `generate_packet(psdu_bytes, rate_mbps, scrambler_seed=0b1011101)` — Full PPDU Assembly
+Chains the full Milestone 1 transmitter in two parallel bit-to-symbol paths and concatenates them in time:
+1. `preamble = generate_preamble()` $\rightarrow$ `320` samples (`STF` + `LTF`).
+2. `SIGNAL` (`symbol_index=0`, always BPSK $R=1/2$, unscrambled) $\rightarrow$ `80` samples.
+3. `DATA` (`symbol_index = 1..N_SYM`, using `RATE_PARAMS[rate_mbps]`) $\rightarrow$ `N_SYM * 80` samples:
+   ```python
+   data_ofdm_syms = [
+       modulate_ofdm_symbol(data_syms[m * 48 : (m + 1) * 48], symbol_index=m + 1)
+       for m in range(len(data_syms) // 48)
+   ]
+   frame = np.concatenate([preamble, signal_sym] + data_ofdm_syms)
+   ```
+   - The list comprehension slices `data_syms` into `48`-subcarrier chunks (`0:48`, `48:96`, ...) and assigns `symbol_index = m + 1` (because `symbol_index = 0` was already used by `SIGNAL`).
+   - `[preamble, signal_sym] + data_ofdm_syms` uses Python **list concatenation (`+`)** to flatten `[preamble, signal_sym]` and `[data_0, data_1, ...]` into **one flat list of 1D arrays** for `np.concatenate(...)` (without `+`, putting `data_ofdm_syms` inside `[...]` would create a nested list of arrays!).
+
+#### 4. IEEE Std 802.11a-1999 Annex G Erratum Note
+During verification against `802.11a.pdf`, we caught a famous erratum in the 1999 standard: **Tables G.15–G.22** use `scrambler_seed = 0b1011101` (`93`), whereas **Table G.24** ("The entire packet") was published using `scrambler_seed = 0b1111111` (`127`). Moreover, Annex G applies an informative $w_T(k)=0.5$ edge taper at sample indices `0` and `80` (`1`-sample overlap), whereas our normative rectangular pulse window (`Clause 17.3.2.4`) uses $1.0$ everywhere—so interior samples (`1..79` of every symbol) match Table G.12 and Table G.24 to all 3 published decimal digits!
+- **Verification (`tests/test_tx.py`):** All **4/4** tests (`BPSK/QPSK/16-QAM/64-QAM` exhaustive constellations & unit power, Annex G Tables G.10–G.12 & G.22–G.24, plus all 8 rates `6..54 Mbps`) — **PASSED (`16/16` Milestone 1 complete)**.

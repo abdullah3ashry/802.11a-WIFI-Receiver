@@ -9,6 +9,7 @@
 >    - `README.md` (GitHub repository front page — project overview, file tree, milestone status table, and run instructions).
 >    - `docs/learning_guide.md` (for the student — extreme detail in plain language + math + code intuition explaining *what*, *how*, and *why*).
 >    - `docs/project_report.md` (for formal CIE 478 submission — academic/engineering documentation of architecture, module I/O, equations, test setup, expected vs. actual results, limitations, fixed-point analysis, and Engineering Decision Matrix).
+> 3. **Generate a verification figure for every completed block/milestone:** Update `scripts/generate_figures.py` to render clear diagnostic/verification plots into `docs/figures/`, embed them in `docs/project_report.md`, and accompany every figure with an explicit explanation of what it proves about block performance.
 
 ---
 
@@ -23,6 +24,22 @@
 - **Run only STF tests:**
   ```powershell
   .\.venv\Scripts\pytest.exe -k test_stf -v
+  ```
+- **Run completed channel tests (`apply_timing_offset` & `apply_cfo`):**
+  ```powershell
+  .\.venv\Scripts\pytest.exe tests/test_channel.py -k "test_timing or test_cfo" -v
+  ```
+- **Run full channel test suite:**
+  ```powershell
+  .\.venv\Scripts\pytest.exe tests/test_channel.py -v
+  ```
+- **Run full transmitter (`tx.py`) test suite:**
+  ```powershell
+  .\.venv\Scripts\pytest.exe tests/test_tx.py -v
+  ```
+- **Regenerate all verification figures (`docs/figures/`):**
+  ```powershell
+  .\.venv\Scripts\python.exe scripts\generate_figures.py
   ```
 
 ---
@@ -40,22 +57,36 @@
 | `src/ofdm/__init__.py` | Done | Package marker |
 | `src/ofdm/constants.py` | Done | 802.11a timing/FFT constants, STF/LTF sequences, `subcarriers_to_ifft_bins()` |
 | `src/ofdm/preamble.py` | Done | `generate_stf()`, `generate_ltf()`, and `generate_preamble()` complete & verified |
+| `src/ofdm/channel.py` | Done | `apply_timing_offset()`, `apply_cfo()`, `apply_multipath()`, `apply_awgn()` complete & verified |
+| `src/ofdm/coding.py` | Done | `build_signal_bits()`, `scramble()`, `prepare_data_bits()`, `convolutional_encode()`, `interleave()` complete & verified |
+| `src/ofdm/tx.py` | Done | `map_bits_to_symbols()`, `modulate_ofdm_symbol()`, `generate_packet()` complete & verified |
 | `tests/test_preamble.py` | Done | Unit tests for STF and LTF (`3/3 passed` against Annex G Tables G.3 & G.6) |
-| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through STF & LTF concepts) |
-| `docs/project_report.md` | Active | Submission-ready technical report draft (updated as each module is verified) |
+| `tests/test_channel.py` | Done | Unit tests for timing offset, CFO, multipath FIR, and AWGN (`4/4 passed`) |
+| `tests/test_coding.py` | Done | Unit tests vs. Annex G Tables G.7–G.9 & G.15–G.21 (`5/5 passed`) |
+| `tests/test_tx.py` | Done | Unit tests vs. Tables 81–85 & Annex G Tables G.10–G.12, G.22–G.24 across all 8 rates (`4/4 passed`) |
+| `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
+| `docs/figures/` | Active | Rendered verification figures (`fig1_preamble_waveforms.png`, `fig2_channel_impairments.png`, `fig3_tx_constellations_and_packet.png`) |
+| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through full Milestone 1 Section 1.6 `tx.py`) |
+| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–3 with explanations + Section 2.6 `tx.py`) |
 
 ---
 
 ## 3. Milestone Roadmap & Current Status
 
-- [ ] **Milestone 1 — Setup & Verified 802.11a Packet Generator** *(IN PROGRESS)*
+- [x] **Milestone 1 — Setup & Verified 802.11a Packet Generator** *(COMPLETE — `16/16` passed)*
   - [x] Python `.venv` setup & project layout
   - [x] `constants.py` + `subcarriers_to_ifft_bins()`
   - [x] `generate_stf()` implemented & verified against Annex G Table G.3 (`2 passed`)
   - [x] `generate_ltf()` & `generate_preamble()` implemented & verified against Annex G Table G.6 (`3/3 passed`)
-  - [ ] **Channel & impairment simulator (`src/ofdm/channel.py`)** — *NEXT PIECE* (sample timing offset/idle padding, CFO $\Delta f$, multipath FIR channel, AWGN)
-  - [ ] `SIGNAL` & `DATA` symbol encoder (scrambler, convolutional encoder, puncturing, interleaver, QAM/PSK mapper, pilot insertion, CP addition) verified against Annex G Table G.24
-- [ ] **Milestone 2 — Synchronization Front-End (Phase I Tasks 1 & 2 + Optional AGC)**
+  - [x] **Channel & impairment simulator (`src/ofdm/channel.py`)** — *DONE*
+    - [x] `apply_timing_offset()` & `apply_cfo()` implemented & verified (`2/2 passed`)
+    - [x] `apply_multipath()` & `apply_awgn()` implemented & verified (`4/4 passed`)
+  - [x] **`SIGNAL` & `DATA` symbol encoder** — *DONE*
+    - [x] `RATE_PARAMS`, `PILOT_BASE`, `PILOT_POLARITY_SEQ` in `src/ofdm/constants.py`
+    - [x] `build_signal_bits()`, `scramble()`, `prepare_data_bits()` in `src/ofdm/coding.py` verified vs. Annex G Tables G.7, G.15–G.17 (`3/3 passed`)
+    - [x] `convolutional_encode()` & `interleave()` in `src/ofdm/coding.py` verified vs. Annex G Tables G.8, G.9, G.18, G.21 (`5/5 passed`)
+    - [x] Constellation mapper, pilot insertion, IFFT & CP (`src/ofdm/tx.py`) verified against Annex G Tables G.10–G.12, G.22–G.24 (`4/4 passed`)
+- [ ] **Milestone 2 — Synchronization Front-End (Phase I Tasks 1 & 2 + Optional AGC)** *(NEXT)*
   - [ ] Task 1: STF-based packet detection (autocorrelation plateau, window $L$, threshold, $P_{FA}$ & missed-detection tests)
   - [ ] Task 2: Coarse CFO estimation & compensation ($\pm 625\text{ kHz}$ range, wrap-around behavior outside range, AWGN tests)
   - [ ] *(Optional Bonus +2 marks)*: Automatic Gain Control (AGC) before packet detection
@@ -79,7 +110,9 @@
 
 ## 4. Immediate Next Action
 
-1. Begin **`src/ofdm/channel.py`** (alternating small functions):
-   - Agent implements & explains `apply_timing_offset` and `apply_cfo` ($r[n] = s[n] e^{j 2\pi \Delta f n / f_s}$).
-   - User implements `apply_awgn` (adding complex Gaussian noise for a target SNR in dB) & `apply_multipath`.
-2. Then build the `SIGNAL` & `DATA` transmitter chain to finish Milestone 1.
+> **Current State:** **Milestone 1 is COMPLETE!** `src/ofdm/tx.py` (`4/4`) and the full Milestone 1 test suite (`16/16`) are passing against IEEE Std 802.11a-1999 Annex G, `fig3_tx_constellations_and_packet.png` is generated, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are synchronized.
+
+1. **Begin Milestone 2 — Phase I Task 1 (STF-Based Packet Detection) in `src/ofdm/sync.py` & `tests/test_sync.py`** (alternating explanation + implementation):
+   - Explain delayed autocorrelation $P(d)$, energy normalization $M(d) = |P(d)|^2 / (E_1(d) E_2(d))$, sliding window $L$, zero/low-energy guard, threshold selection, and plateau detection vs. $P_{FA}$ / missed-detection trade-offs.
+   - Implement STF packet detector, verify with independent unit tests (`tests/test_sync.py`), and generate Fig. 4 verification plot (`M(d)` plateau & ROC/threshold sweep) for `docs/project_report.md`.
+2. Next in Milestone 2: Phase I Task 2 (Coarse CFO estimation & NCO compensation over $\pm 625\text{ kHz}$ + wrap-around/AWGN tests) and optional AGC.

@@ -65,3 +65,98 @@ def subcarriers_to_ifft_bins(k_indices: np.ndarray, values: np.ndarray) -> np.nd
     ifft_in = np.zeros(N_FFT, dtype=np.complex128)
     ifft_in[k_indices % N_FFT] = values
     return ifft_in
+
+
+# Rate-dependent parameters (Clause 17.3.2.2 Table 78, 17.3.4 Table 80, 17.3.5.7 Table 81)
+RATE_PARAMS: dict[int, dict] = {
+    6: {
+        "rate_bits": (1, 1, 0, 1),
+        "modulation": "BPSK",
+        "coding_rate": "1/2",
+        "n_bpsc": 1,
+        "n_cbps": 48,
+        "n_dbps": 24,
+        "k_mod": 1.0,
+    },
+    9: {
+        "rate_bits": (1, 1, 1, 1),
+        "modulation": "BPSK",
+        "coding_rate": "3/4",
+        "n_bpsc": 1,
+        "n_cbps": 48,
+        "n_dbps": 36,
+        "k_mod": 1.0,
+    },
+    12: {
+        "rate_bits": (0, 1, 0, 1),
+        "modulation": "QPSK",
+        "coding_rate": "1/2",
+        "n_bpsc": 2,
+        "n_cbps": 96,
+        "n_dbps": 48,
+        "k_mod": 1.0 / np.sqrt(2.0),
+    },
+    18: {
+        "rate_bits": (0, 1, 1, 1),
+        "modulation": "QPSK",
+        "coding_rate": "3/4",
+        "n_bpsc": 2,
+        "n_cbps": 96,
+        "n_dbps": 72,
+        "k_mod": 1.0 / np.sqrt(2.0),
+    },
+    24: {
+        "rate_bits": (1, 0, 0, 1),
+        "modulation": "16-QAM",
+        "coding_rate": "1/2",
+        "n_bpsc": 4,
+        "n_cbps": 192,
+        "n_dbps": 96,
+        "k_mod": 1.0 / np.sqrt(10.0),
+    },
+    36: {
+        "rate_bits": (1, 0, 1, 1),
+        "modulation": "16-QAM",
+        "coding_rate": "3/4",
+        "n_bpsc": 4,
+        "n_cbps": 192,
+        "n_dbps": 144,
+        "k_mod": 1.0 / np.sqrt(10.0),
+    },
+    48: {
+        "rate_bits": (0, 0, 0, 1),
+        "modulation": "64-QAM",
+        "coding_rate": "2/3",
+        "n_bpsc": 6,
+        "n_cbps": 288,
+        "n_dbps": 192,
+        "k_mod": 1.0 / np.sqrt(42.0),
+    },
+    54: {
+        "rate_bits": (0, 0, 1, 1),
+        "modulation": "64-QAM",
+        "coding_rate": "3/4",
+        "n_bpsc": 6,
+        "n_cbps": 288,
+        "n_dbps": 216,
+        "k_mod": 1.0 / np.sqrt(42.0),
+    },
+}
+
+# Base pilot values at subcarriers [-21, -7, +7, +21] (Clause 17.3.5.9 Equation 24)
+PILOT_BASE = np.array([1.0, 1.0, 1.0, -1.0], dtype=np.complex128)
+
+# 127-element pilot polarity sequence p_{0..126} (Clause 17.3.5.9 Equation 25)
+PILOT_POLARITY_SEQ = np.array(
+    [
+        1, 1, 1, 1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, 1,
+        -1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1, 1, 1, 1, -1, 1,
+        1, 1, -1, 1, 1, -1, -1, 1, 1, 1, -1, 1, -1, -1, -1, 1,
+        -1, 1, -1, -1, 1, -1, -1, 1, 1, 1, 1, 1, -1, -1, 1, 1,
+        -1, -1, 1, -1, 1, -1, 1, 1, -1, -1, -1, 1, 1, -1, -1, -1,
+        -1, 1, -1, -1, 1, -1, 1, 1, 1, 1, -1, 1, -1, 1, -1, 1,
+        -1, -1, -1, -1, -1, 1, -1, 1, 1, -1, 1, -1, 1, 1, 1, -1,
+        -1, 1, -1, -1, -1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+    ],
+    dtype=np.float64,
+)
