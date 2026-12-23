@@ -116,11 +116,75 @@ To complete the Milestone 1 reference baseband transmitter, constellation mappin
 
 ## 4. Phase I: Independent Algorithm Development and Unit Testing
 
-*(Each module below will document: Inputs/Outputs, Algorithm Equations, Controlled Test Conditions, Expected vs. Actual Results, Plots/Metrics, and Observed Limitations.)*
+### 4.1 Task 1: STF-Based Packet Detection (`src/ofdm/sync.py`)
 
-- **4.1 Task 1:** STF-Based Packet Detection
-- **4.2 Task 2:** Coarse CFO Estimation and Compensation
-- **4.3 Task 3:** LTF-Based Packet Timing Acquisition
+- **Purpose & Module Interface:**
+  - `stf_autocorrelation(signal, window_len=32, lag=16, energy_eps=1e-12) -> (p, metric, e1, e2)`: Computes the delayed conjugate autocorrelation $P(d)$, trailing/leading window energies $E_1(d), E_2(d)$, and the energy-guarded normalized metric $M(d) \in [0, 1]$ over any complex baseband stream $r[n]$.
+  - `detect_packet(signal, window_len=32, threshold=0.4, min_plateau=16, lag=16, energy_eps=1e-12) -> (detected, start_idx, metric)`: Scans $M(d)$ for the first contiguous run of at least $K = \text{min\_plateau}$ samples satisfying $M(d) \ge \gamma$ rather than triggering on a single-sample peak.
+- **Equations Implemented (CIE 478 Section 4.1, $N = 16$):**
+  $$P(d) = \sum_{n=0}^{L-1} r[d + n + N]\,r^*[d + n], \qquad E_1(d) = \sum_{n=0}^{L-1} |r[d + n]|^2, \qquad E_2(d) = \sum_{n=0}^{L-1} |r[d + n + N]|^2$$
+  $$M(d) = \begin{cases} \dfrac{|P(d)|^2}{E_1(d)\,E_2(d)}, & E_1(d) > \epsilon \text{ and } E_2(d) > \epsilon, \\ 0, & \text{otherwise.} \end{cases}$$
+- **Design Choices & Parameter Justification ($L = 32,\ \gamma = 0.40,\ K = 16$):**
+  1. **Integration Window Length ($L = 32$):** Across the 160-sample STF, the noiseless correlation plateau spans $160 - N - L + 1 = 145 - L$ samples ($129, 113, 97, 81$ for $L \in \{16, 32, 48, 64\}$). Under pure complex AWGN, $M(d) \sim \text{Beta}(1, L - 1)$ with mean $1/L$ and single-sample false-alarm tail $(1 - \gamma)^{L-1}$. Choosing $L = 32$ lowers the single-sample false-alarm probability by $>3500\times$ relative to $L = 16$ ($1.33\times 10^{-7}$ vs. $4.70\times 10^{-4}$ at $\gamma = 0.40$) while retaining a wide **113-sample plateau** and keeping the 10 dB start offset tighter ($-15.2$ samples vs. $-40.4$ at $L = 64$), preserving $84.5\%$ detection at $2\text{ dB}$ SNR (vs. $64.5\%$ at $L = 64$).
+  2. **Detection Threshold ($\gamma = 0.40$):** Sweeping $\gamma \in [0.20, 0.80]$ with $L=32, K=16$ shows that raising $\gamma$ above $0.50$ severely degrades low-SNR sensitivity ($P_D$ at $2\text{ dB}$ drops from $84.5\%$ at $\gamma=0.40$ to $21.5\%$ at $\gamma=0.50$ and $1.5\%$ at $\gamma=0.60$), whereas $\gamma = 0.40$ sits squarely in the balanced operating region ($P_D = 84.5\%$ at $2\text{ dB}$, $99.5\%$ at $4\text{ dB}$, $100\%$ at $\ge 6\text{ dB}$) with **$0$ observed false alarms** across $2,000$ noise-only frames even at $K=1$.
+  3. **Plateau Persistence ($K = \text{min\_plateau} = 16$):** Requiring $K = 16$ consecutive samples ($1$ STF repetition period) above $\gamma$ filters transient interference and short periodic bursts while firing on average $46.8$ samples into the 160-sample STF at $10\text{ dB}$ SNR—leaving **113.2 clean STF samples** ahead of LTF for Task 2 coarse CFO averaging.
+- **Controlled Unit Test Results (`tests/test_sync.py` — `5/5` passed; `21/21` suite):**
+  1. Zero-input and ultra-low-energy (`1e-9 * preamble`) inputs produce exact `0.0` metric without `NaN`/`Inf`; noiseless plateau `[120, 233)` stays at `1.0` under `0`, `+250 kHz`, and `-400 kHz` CFO while `angle(P)` matches $2\pi\Delta f N / f_s$ (`PASSED`).
+  2. Noiseless full packet detection succeeds with default `(L=32, gamma=0.4, K=16)` and rejects a 30-sample short periodic burst in random background that triggers `K=1` (`PASSED`).
+  3. AWGN SNR sweep (`20, 10, 5, 0, -5 dB`, 30 trials/SNR): `100%` valid detection at `10` & `20 dB` and `>= 85%` at `5 dB` (`PASSED`).
+  4. Noise-only test (200 frames $\times$ 400 samples): `0` false alarms ($P_{FA} = 0.0$) and empirical $\mathbb{E}[M] \approx 0.03125 = 1/32$ (`PASSED`).
+  5. Parameter sweeps verify exact `145 - L` plateau widths, strictly decreasing noise floors across $L \in \{16, 32, 48, 64\}$, sensitivity vs. false-alarm trade-offs across $\gamma \in [0.20, 0.80]$, and noise-spike suppression across $K \in [1, 150]$ (`PASSED`).
+- **Observed Limitations:**
+  - Because $M(d)$ ramps upward over the $L$ samples preceding $d_0$, `start_idx` exhibits an intentional negative bias of roughly $-15$ samples at $10\text{ dB}$ SNR (rising-edge trigger), which is refined to sample-exact alignment by LTF cross-correlation in Task 3.
+  - At very low SNR ($\le 0\text{ dB}$), $\mathbb{E}[M(d) \mid H_1] \approx (\frac{\text{SNR}}{\text{SNR}+1})^2 \le 0.25$, so `gamma=0.40, K=16` drops to $12.0\%$ valid detection at $0\text{ dB}$—well below IEEE 802.11a's minimum operating SNR (~4–6 dB for BPSK $R=1/2$).
+
+![Figure 4: STF Normalized Autocorrelation Metric Overview and Null Distribution](figures/fig4_stf_metric_overview.png)
+
+*Figure 4 Explanation:* Top: $M(d)$ computed by `stf_autocorrelation(..., L=32)` across noiseless, 10 dB, 5 dB, and 0 dB packets arriving at $d_0 = 120$, showing the characteristic 113-sample plateau ($d \in [120, 232]$), threshold $\gamma = 0.40$, and rising-edge detection marker at 10 dB ($d=104$). Bottom: Empirical noise-only histograms across $2,000 \times 400$-sample frames match the exact $\text{Beta}(1, L - 1)$ density $(L-1)(1-m)^{L-2}$ and mean $1/L$, demonstrating the exponential tail shrinkage as $L$ grows from $16$ to $64$.
+
+![Figure 4a: STF Window Length L Parameter Sweep](figures/fig4a_sweep_window_len.png)
+
+*Figure 4a Explanation:* Four-panel sweep of $L \in \{16, 32, 48, 64\}$ at $\gamma = 0.40, K = 16$ (200 packet trials/SNR; 2,000 noise frames). Increasing $L$ drives single-sample $P_{FA}$ down by orders of magnitude (top right) at the expense of narrower plateau width $145 - L$ (bottom left), earlier rising-edge offset (bottom right), and slightly reduced $2\text{ dB}$ sensitivity (top left). $L = 32$ balances all four axes.
+
+![Figure 4b: STF Threshold Gamma Parameter Sweep](figures/fig4b_sweep_threshold.png)
+
+*Figure 4b Explanation:* Sweep of $\gamma \in [0.20, 0.80]$ at $L = 32, K = 16$. Lowering $\gamma$ improves low-SNR $P_D$ (left), while $\gamma = 0.20$ incurs an $8.25\%$ frame $P_{FA}$ at $K=1$ (center). The summary trade-off plot (right) places $\gamma = 0.40$ inside the balanced operating band (`0.35–0.50`), achieving $84.5\%$ valid $P_D$ at $2\text{ dB}$ and $99.5\%$ at $4\text{ dB}$ with zero observed false alarms ($< 5\times 10^{-4}$).
+
+![Figure 4c: STF Plateau Persistence K Parameter Sweep](figures/fig4c_sweep_min_plateau.png)
+
+*Figure 4c Explanation:* Sweep of `min_plateau` $K \in [1, 96]$ at $L = 32$. Under low-threshold stress tests ($\gamma = 0.12, 0.16, 0.20$, middle panel), requiring $K$ consecutive samples produces a multi-decade waterfall reduction in frame $P_{FA}$ while $\gamma = 0.40$ stays below the $5\times 10^{-4}$ floor across all $K$. Right: At $10\text{ dB}$, $K = 16$ confirms detection $46.8$ samples into the STF, leaving $113.2$ STF samples before the LTF starts for Task 2 coarse CFO averaging.
+
+### 4.2 Task 2: Coarse CFO Estimation and Compensation (`src/ofdm/sync.py`)
+
+- **Purpose & Module Interface:**
+  - `estimate_coarse_cfo(p, start_idx, offset=32, avg_len=32, lag=16, fs=20e6) -> float`: Reuses the precomputed STF autocorrelation array $P(d)$ from `stf_autocorrelation()` directly—eliminating redundant complex multiplications—skips `offset=32` samples past the rising-edge `start_idx`, coherently sums `avg_len=32` consecutive autocorrelation values across the clean STF plateau, and returns $\widehat{\Delta f}_{\text{coarse}}$ in Hz.
+  - `compensate_cfo(signal, cfo_hz, fs=20e6, initial_phase=0.0) -> np.ndarray`: Applies a Numerically Controlled Oscillator (NCO) counter-rotating complex phasor to remove the estimated frequency offset from the received baseband stream.
+- **Equations Implemented (CIE 478 Section 4.2, $N = 16$, $f_s = 20\text{ MHz}$):**
+  $$P_{\text{acc}} = \sum_{d = \text{start\_idx} + \text{offset}}^{\text{start\_idx} + \text{offset} + \text{avg\_len} - 1} P(d), \qquad \widehat{\Delta f}_{\text{coarse}} = \frac{f_s}{2\pi N}\,\arg(P_{\text{acc}})$$
+  $$r_c[n] = r[n]\,e^{-j\left(2\pi \widehat{\Delta f}_{\text{coarse}} n / f_s + \phi_0\right)}, \qquad n = 0, \dots, \text{len}(r) - 1$$
+  Because $\arg(P_{\text{acc}}) \in (-\pi, \pi]$, the unambiguous estimation range is $|\Delta f| \le \frac{f_s}{2N} = \pm 625\text{ kHz}$, with periodic wrap-around (aliasing period $f_s / N = 1,250\text{ kHz}$) outside that band.
+- **Design Choices & Parameter Justification (`offset = 32`, `avg_len = 32`, Direct $P(d)$ Reuse):**
+  1. **Direct Reuse of $P(d)$:** Computing $\widehat{\Delta f}_{\text{coarse}}$ from the already-computed Task 1 autocorrelation array `p` keeps Task 1 and Task 2 modular while avoiding extra conjugate multipliers in both floating-point and Phase III fixed-point datapaths.
+  2. **Rising-Edge Guard (`offset = 32`):** Because `detect_packet()` triggers on the STF rising edge (mean offset $-15.2$ samples at $10\text{ dB}$ SNR), evaluating `P(start_idx)` directly would include pre-packet thermal noise. Skipping `offset = 32` samples moves the evaluation start squarely inside the clean STF plateau ($d \ge d_0$).
+  3. **Coherent Averaging Length (`avg_len = 32` vs. Single-Point `avg_len = 1` and `avg_len >= 64`):** Summing `avg_len = 32` consecutive $P(d)$ samples adds only complex additions and lowers AWGN CFO RMSE across the IEEE 802.11a operating regime relative to single-point `avg_len = 1` ($12.73$ vs. $19.41\text{ kHz}$ at $4\text{ dB}$; $5.40$ vs. $8.03\text{ kHz}$ at $10\text{ dB}$; $1.51$ vs. $2.70\text{ kHz}$ at $20\text{ dB}$), while preserving a **49-sample late-trigger STF safety margin** before `P(d)` enters LTF $\text{GI}_2$. By contrast, `avg_len = 64` shrinks that margin to 17 samples and degrades at very low SNR ($32.53\text{ kHz}$ at $2\text{ dB}$ and $95.54\text{ kHz}$ at $0\text{ dB}$) when late STF triggers spill into the uncorrelated LTF. Across all tested SNRs $\ge 2\text{ dB}$, worst-case `avg_len = 32` error stays $\le 134.02\text{ kHz}$ ($\le 45.33\text{ kHz}$ for $\text{SNR} \ge 4\text{ dB}$), guaranteeing reliable handoff into Task 4's LTF fine-CFO capture range ($\pm 156.25\text{ kHz}$).
+- **Controlled Unit Test Results (`tests/test_sync.py` — `9/9` passed; `25/25` full suite):**
+  1. **Zero, positive, negative, and near-boundary CFO:** Verified across $\{0, +50, -120, +250, -400, \pm 600, \pm 620\}\text{ kHz}$ with both `avg_len=32` and `avg_len=1` (maximum noiseless error $< 10^{-6}\text{ Hz}$, plus zero-array safety and input validation) (`PASSED`).
+  2. **Out-of-range wrap-around:** Verified exact $1,250\text{ kHz}$ aliasing at $\pm 700\text{ kHz} \rightarrow \mp 550\text{ kHz}$, $\pm 800\text{ kHz} \rightarrow \mp 450\text{ kHz}$, and $\pm 1,250\text{ kHz} \rightarrow 0\text{ Hz}$, and confirmed that compensating $+700\text{ kHz}$ by $-550\text{ kHz}$ leaves a $+1,250\text{ kHz}$ sample-by-sample phase slope across the preamble (`PASSED`).
+  3. **NCO compensation:** Verified exact full-packet waveform recovery (`atol=1e-9`) and residual CFO cancellation ($< 10^{-6}\text{ Hz}$) across $\{0, +250, -400, \pm 600\}\text{ kHz}$, plus `initial_phase` rotation and invalid-input checks (`PASSED`).
+  4. **AWGN accuracy & averaging gain:** Across $20, 10, 5, 0\text{ dB}$ SNR (`+250 kHz`) and `10 dB` (`-300 kHz`), verified monotonic RMSE reduction with SNR, strict RMSE improvement of `avg_len=32` over `avg_len=1`, and all residuals at $\ge 5\text{ dB}$ strictly inside $\pm 156.25\text{ kHz}$ (`PASSED`).
+- **Observed Limitations:**
+  - **Hard $\pm 625\text{ kHz}$ unambiguous ceiling:** Offsets exceeding $\pm 625\text{ kHz}$ wrap modulo $1,250\text{ kHz}$, leaving an integer multiple of $4\Delta F = 1,250\text{ kHz}$ that cancels in STF periodicity and cannot be fixed by downstream LTF fine-CFO estimation ($\pm 156.25\text{ kHz}$).
+  - **Low-SNR late-trigger spillover:** At $0\text{ dB}$ SNR (below standard 802.11a operating SNR), delayed plateau triggers shift the `offset + avg_len` window toward LTF $\text{GI}_2$, increasing `avg_len=32` RMSE on detected bursts to $62.59\text{ kHz}$ (max $233.94\text{ kHz}$).
+
+![Figure 5: Coarse CFO Estimator Linearity, Wrap-Around Behavior, NCO Phase Cancellation, and 10 dB AWGN Residual](figures/fig5_coarse_cfo_verification.png)
+
+*Figure 5 Explanation:* Top: Estimator sweep from $-1,000$ to $+1,000\text{ kHz}$ proves exact $y=x$ tracking across $[-625, +625]\text{ kHz}$ (maximum noiseless error $5.68\times 10^{-11}\text{ Hz}$) and sawtooth aliasing outside $\pm 625\text{ kHz}$ (e.g., $\pm 700\text{ kHz} \rightarrow \mp 550\text{ kHz}$). Bottom-left: Unwrapped relative phase drift over the 320-sample preamble collapses flat to $0\text{ rad}$ after `compensate_cfo()` for all in-range offsets ($+250, -400, +600\text{ kHz}$), whereas the aliased $+700\text{ kHz}$ case retains a $+40\pi$ drift ($+1,250\text{ kHz}$ residual). Bottom-right: At $10\text{ dB}$ AWGN across $\{-600 \dots +600\}\text{ kHz}$, NCO compensation cuts initial CFO down to a uniform $4.88\text{–}5.68\text{ kHz}$ residual RMSE—more than $27\times$ below Task 4's $156.25\text{ kHz}$ fine-CFO capture limit.
+
+![Figure 5a: Coarse CFO AWGN RMSE vs. SNR and Coherent P(d) Averaging Length Trade-Off](figures/fig5a_coarse_cfo_awgn_sweep.png)
+
+*Figure 5a Explanation:* Left: End-to-end Task 1 $\rightarrow$ Task 2 RMSE vs. SNR for $250\text{ kHz}$ CFO (`200` trials/SNR, `500` at $0\text{ dB}$). For $\text{SNR} \ge 4\text{ dB}$, `avg_len=32` improves accuracy over `avg_len=1` and `avg_len=16` while keeping all errors well below the $156.25\text{ kHz}$ Task 4 boundary. Right: Sweeping `avg_len` from $1$ to $96$ illustrates the core design trade-off—longer coherent sums reduce variance at $6$ and $10\text{ dB}$, but shrink the late-trigger STF safety margin (`81 - avg_len`), causing $2\text{ dB}$ RMSE to climb once `avg_len >= 48` spills into LTF $\text{GI}_2$. Selecting `avg_len = 32` secures most of the coherent gain ($5.40\text{ kHz}$ @ $10\text{ dB}$) while preserving a 49-sample margin.
+
+- **4.3 Task 3:** LTF-Based Packet Timing Acquisition *(Next)*
 - **4.4 Task 4:** Fine CFO Estimation and Compensation Using the LTF
 - **4.5 Task 5:** CP-Based OFDM Symbol Timing and Delay-Spread Analysis
 - **4.6 Task 6:** Channel Estimation and Frequency-Domain Equalization
@@ -142,9 +206,9 @@ To complete the Milestone 1 reference baseband transmitter, constellation mappin
 
 ## 7. Engineering Decision Matrix
 
-*(Populated continuously as design decisions are evaluated across Phases I–III. Receiver synchronization, equalization, and fixed-point entries will be added in Milestones 2–7.)*
+*(Populated continuously as design decisions are evaluated across Phases I–III. Remaining rows for Fine CFO, LTF timing, CP symbol windowing, ZF vs. MMSE equalization, and fixed-point `Qm.n` formats will be added as each module is verified.)*
 
-| Design Decision | Alternatives Considered | Key Criteria (Relative Importance) | Selected Option | Justification |
+| Design Decision / Subsystem | Alternatives Considered | Key Criteria (Relative Importance) | Selected Option | Quantitative Trade-Off & Justification |
 |---|---|---|---|---|
 | **Multipath Channel Model** | (1) Deterministic fixed FIR taps only; (2) Random Rayleigh exp-PDP taps only; (3) Fractional-delay sinc FIR; (4) Generic FIR + Phase 2 Rayleigh helper | Unit-test exactness (High), statistical realism for BER (High), complexity (Medium) | Generic `apply_multipath(signal, channel_taps)` (`mode="full"`) + `generate_rayleigh_taps()` (`normalize_energy=False` default) | Enables exact known $H[k]$ in Phase I tests and true Rayleigh indoor delay-spread statistics in Phase II without duplicating FIR code; `mode="full"` preserves echo tails. |
 | **Timing Offset Model** | (1) Circular shift (`np.roll`); (2) Integer-sample zero padding; (3) Fractional-delay resampling | Physical realism (High), exact sample ground truth (High), complexity (Low) | Integer-sample zero padding with AWGN applied *after* padding | Avoids wrap-around artifacts of `np.roll`, gives exact `true_start = leading_zeros` for Task 1/3 testing, and ensures idle regions carry thermal noise. |
@@ -152,3 +216,8 @@ To complete the Milestone 1 reference baseband transmitter, constellation mappin
 | **Channel Cascade Order** | (1) AWGN before timing offset; (2) `Multipath → Gain → Timing → CFO → AWGN` | Physical fidelity (High), false-alarm test validity (High) | `Multipath → Gain → Timing → CFO → AWGN` | Matches real RF reception where LO mismatch (CFO) and thermal noise (AWGN) occur inside the receiver across both idle and active samples. |
 | **Amplitude Scaling / Path Loss** | (1) Assume fixed unit-amplitude packet; (2) Explicit `apply_gain(signal, gain)` before timing offset | AGC bonus readiness (High), Phase III dynamic-range testing (High), complexity (Low) | `apply_gain(signal, gain)` + measure `signal_power` *after* gain and *before* padding | Supports arbitrary received amplitudes for AGC convergence and fixed-point overflow/underflow tests while keeping `apply_awgn` SNR accurate. |
 | **Initial Carrier Phase** | (1) Fix initial phase $\phi_0 = 0$; (2) Optional `phase_rad=0.0` in `apply_cfo` | Realism (Medium), backward compatibility (High), complexity (Low) | Optional `phase_rad=0.0` default | Preserves zero-phase default for existing tests while allowing explicit validation of phase-insensitive sync and channel estimation. |
+| **STF Integration Window ($L$)** | $L \in \{16, 32, 48, 64\}$ | False-alarm suppression (High), plateau length / timing margin (High), low-SNR $P_D$ (High) | **$L = 32$** | Cuts theoretical single-sample $P_{FA}$ at $\gamma=0.40$ from $4.70\times 10^{-4}$ ($L=16$) to $1.33\times 10^{-7}$, retains a 113-sample plateau (vs. 81 at $L=64$), and holds $P_D = 84.5\%$ at $2\text{ dB}$ SNR (`fig4a`). |
+| **STF Detection Threshold ($\gamma$)** | $\gamma \in [0.20, 0.80]$ | False-alarm immunity (High), low-SNR detection probability $P_D$ (High) | **$\gamma = 0.40$** | Avoids the high noise vulnerability of $\gamma \le 0.20$ ($P_{FA}=8.25\%$ at $K=1$) while preserving $84.5\%$ valid $P_D$ at $2\text{ dB}$ and $99.5\%$ at $4\text{ dB}$ (vs. $21.5\%$ at $2\text{ dB}$ for $\gamma=0.50$) (`fig4b`). |
+| **STF Plateau Persistence ($K$)** | $K \in \{1, 4, 8, 16, 32, 48, 64, 96\}$ | Residual spike rejection (High), remaining STF budget for CFO (High) | **$K = 16$** | Equal to 1 STF period; crushes residual noise spikes by $>2\text{ decades}$ under stress thresholds while leaving $113.2$ STF samples before LTF for coarse CFO estimation (`fig4c`). |
+| **Coarse CFO Estimation & $P(d)$ Averaging** | Single-point `avg_len=1`, or `avg_len` $\in \{16, 48, 64, 80, 96\}$, or separate correlator | Hardware multiplier cost (High), CFO RMSE (High), late-trigger margin vs. LTF (High) | **Direct $P(d)$ reuse (`offset=32`, `avg_len=32`)** | Reuses Task 1 `P(d)` with zero extra complex multipliers; skips rising-edge noise (`offset=32`); cuts 10 dB RMSE from $8.03\text{ kHz}$ (`avg_len=1`) to $5.40\text{ kHz}$ while preserving a 49-sample late-trigger margin against LTF spillover (`fig5a`). |
+| **Time-Domain CFO Compensation** | Frequency-domain bin shifting only | Pre-FFT ICI cancellation (High), Phase III NCO readiness (Medium), accuracy (High) | **Complex NCO phasor `exp(-j*(2*pi*df*n/fs + phi0))`** | Cancels inter-carrier interference (ICI) across all subcarriers prior to LTF cross-correlation and FFT; achieves $< 10^{-6}\text{ Hz}$ residual in noiseless tests and supports `initial_phase` handoff for Phase III fixed-point NCO (`fig5`). |

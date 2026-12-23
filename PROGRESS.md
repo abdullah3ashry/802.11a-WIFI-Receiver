@@ -37,6 +37,10 @@
   ```powershell
   .\.venv\Scripts\pytest.exe tests/test_tx.py -v
   ```
+- **Run sync unit tests (`src/ofdm/sync.py`):**
+  ```powershell
+  .\.venv\Scripts\pytest.exe tests/test_sync.py -v
+  ```
 - **Regenerate all verification figures (`docs/figures/`):**
   ```powershell
   .\.venv\Scripts\python.exe scripts\generate_figures.py
@@ -60,14 +64,16 @@
 | `src/ofdm/channel.py` | Done | `apply_timing_offset()`, `apply_gain()`, `apply_cfo(phase_rad=0.0)`, `apply_multipath()`, `apply_awgn()`, + Phase 2 helper `generate_rayleigh_taps()` complete & verified |
 | `src/ofdm/coding.py` | Done | `build_signal_bits()`, `scramble()`, `prepare_data_bits()`, `convolutional_encode()`, `interleave()` complete & verified |
 | `src/ofdm/tx.py` | Done | `map_bits_to_symbols()`, `modulate_ofdm_symbol()`, `generate_packet()` complete & verified |
+| `src/ofdm/sync.py` | Active | Tasks 1 & 2 (`stf_autocorrelation`, `detect_packet`, `estimate_coarse_cfo`, `compensate_cfo`) complete & verified |
 | `tests/test_preamble.py` | Done | Unit tests for STF and LTF (`3/3 passed` against Annex G Tables G.3 & G.6) |
 | `tests/test_channel.py` | Done | Unit tests for timing offset, gain, CFO (+ phase), multipath FIR, AWGN, edge cases & Phase 2 Rayleigh PDP (`8/8 passed`) |
 | `tests/test_coding.py` | Done | Unit tests vs. Annex G Tables G.7–G.9 & G.15–G.21 (`5/5 passed`) |
 | `tests/test_tx.py` | Done | Unit tests vs. Tables 81–85 & Annex G Tables G.10–G.12, G.22–G.24 across all 8 rates (`4/4 passed`) |
+| `tests/test_sync.py` | Active | Unit tests for STF detection & coarse CFO/NCO (`9/9 passed`) |
 | `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
-| `docs/figures/` | Active | Rendered verification figures (`fig1_preamble_waveforms.png`, `fig2_channel_impairments.png`, `fig3_tx_constellations_and_packet.png`) |
-| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through full Milestone 1 Section 1.6 `tx.py`) |
-| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–3 with explanations + Section 2.6 `tx.py` + Section 7 channel EDM) |
+| `docs/figures/` | Active | Rendered verification figures (`fig1`–`fig3`, `fig4`–`fig4c`, `fig5`–`fig5a`) |
+| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 2 Section 2.2 Coarse CFO + Channel enhancements & SNR conversions) |
+| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–5a + Sections 4.1–4.2 & unified Section 7 Decision Matrix for Channel + M2) |
 | `docs/channel_enhancements_diff.md` | Done | Conceptual comparison & additive summary of `feat/channel-enhancements` vs. `main` (`79e2320`) |
 | `mohammed's notes.md` | Active | Personal engineering notes (`apply_gain` + `signal_power` ordering reminder) |
 
@@ -89,10 +95,10 @@
     - [x] `build_signal_bits()`, `scramble()`, `prepare_data_bits()` in `src/ofdm/coding.py` verified vs. Annex G Tables G.7, G.15–G.17 (`3/3 passed`)
     - [x] `convolutional_encode()` & `interleave()` in `src/ofdm/coding.py` verified vs. Annex G Tables G.8, G.9, G.18, G.21 (`5/5 passed`)
     - [x] Constellation mapper, pilot insertion, IFFT & CP (`src/ofdm/tx.py`) verified against Annex G Tables G.10–G.12, G.22–G.24 (`4/4 passed`)
-- [ ] **Milestone 2 — Synchronization Front-End (Phase I Tasks 1 & 2 + Optional AGC)** *(NEXT)*
-  - [ ] Task 1: STF-based packet detection (autocorrelation plateau, window $L$, threshold, $P_{FA}$ & missed-detection tests)
-  - [ ] Task 2: Coarse CFO estimation & compensation ($\pm 625\text{ kHz}$ range, wrap-around behavior outside range, AWGN tests)
-  - [ ] *(Optional Bonus +2 marks)*: Automatic Gain Control (AGC) before packet detection
+- [x] **Milestone 2 — Synchronization Front-End (Phase I Tasks 1 & 2)** *(COMPLETE — `9/9` sync tests passed; `29/29` full suite)*
+  - [x] Task 1: STF-based packet detection (`stf_autocorrelation` + `detect_packet` with $L=32, \gamma=0.40, K=16$, $P_{FA}$ & $L/\gamma/K$ sweeps, `5/5` passed)
+  - [x] Task 2: Coarse CFO estimation & compensation (`estimate_coarse_cfo` reusing $P(d)$ with `offset=32, avg_len=32` + `compensate_cfo` NCO, $\pm 625\text{ kHz}$ range, wrap-around, AWGN RMSE, `4/4` new tests passed)
+  - *(Optional Bonus AGC deferred until after Milestone 7 — see Post-Project Bonus below)*
 - [ ] **Milestone 3 — Precision Timing & Residual CFO (Phase I Tasks 3, 4 & 5)**
   - [ ] Task 3: LTF cross-correlation packet timing acquisition ($T_1, T_2$ peak detection)
   - [ ] Task 4: Fine CFO estimation & compensation ($\pm 156.25\text{ kHz}$ range, combined coarse+fine tests)
@@ -108,14 +114,14 @@
   - [ ] Overflow/saturation/rounding analysis and fixed- vs. floating-point performance comparison
 - [ ] **Milestone 7 — Engineering Decision Matrix & Final Report Polish**
   - [ ] Complete weighted Engineering Decision Matrix (25% of grade) & finalize `docs/project_report.md`
+- [ ] **Post-Project Bonus (+2 marks) — Automatic Gain Control (AGC)** *(DEFERRED — REMIND USER AFTER FINISHING MILESTONE 7)*
+  - [ ] Implement `src/ofdm/agc.py` (`update_agc_step` + `run_agc`: EMA power estimator + log-domain feedback gain loop, `target_power=0.0625`, optional `lock_idx`), unit/integration tests in `tests/test_agc.py`, Fig. 6 plots, and docs.
 
 ---
 
 ## 4. Immediate Next Action
 
-> **Current State:** **Milestone 1 is COMPLETE!** `src/ofdm/tx.py` (`4/4`) and the full Milestone 1 test suite (`16/16`) are passing against IEEE Std 802.11a-1999 Annex G, `fig3_tx_constellations_and_packet.png` is generated, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are synchronized.
+> **Current State:** **Milestone 2 Tasks 1 & 2 (STF Detection + Coarse CFO Estimation & NCO Compensation) are COMPLETE!** `src/ofdm/sync.py` (`estimate_coarse_cfo` + `compensate_cfo`), `tests/test_sync.py` (`9/9`, full suite **`25/25` passed**), verification/sweep figures `fig5` & `fig5a`, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are updated.
 
-1. **Begin Milestone 2 — Phase I Task 1 (STF-Based Packet Detection) in `src/ofdm/sync.py` & `tests/test_sync.py`** (alternating explanation + implementation):
-   - Explain delayed autocorrelation $P(d)$, energy normalization $M(d) = |P(d)|^2 / (E_1(d) E_2(d))$, sliding window $L$, zero/low-energy guard, threshold selection, and plateau detection vs. $P_{FA}$ / missed-detection trade-offs.
-   - Implement STF packet detector, verify with independent unit tests (`tests/test_sync.py`), and generate Fig. 4 verification plot (`M(d)` plateau & ROC/threshold sweep) for `docs/project_report.md`.
-2. Next in Milestone 2: Phase I Task 2 (Coarse CFO estimation & NCO compensation over $\pm 625\text{ kHz}$ + wrap-around/AWGN tests) and optional AGC.
+1. **Begin Milestone 3 — Phase I Task 3 (LTF-Based Packet Timing Acquisition):** Construct the IEEE 802.11a Clause 17.3.3 LTF 64-sample time-domain reference sequence (`T1`), implement LTF cross-correlation packet timing acquisition to locate `T1` and verify `T2 = T1 + 64`, test with known timing offsets and AWGN, and generate verification plots.
+2. **Post-Project Reminder:** Once Milestones 3–7 are complete, remind the user to implement the **Optional Bonus (+2 marks) AGC** module (`src/ofdm/agc.py`).

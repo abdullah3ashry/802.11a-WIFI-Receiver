@@ -19,6 +19,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.gridspec import GridSpec
+from matplotlib.ticker import FixedFormatter, FixedLocator
 import numpy as np
 
 from ofdm.channel import apply_awgn, apply_cfo, apply_timing_offset
@@ -32,6 +33,12 @@ from ofdm.constants import (
     PILOT_SUBCARRIERS,
 )
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
+from ofdm.sync import (
+    compensate_cfo,
+    detect_packet,
+    estimate_coarse_cfo,
+    stf_autocorrelation,
+)
 from ofdm.tx import generate_packet, map_bits_to_symbols
 
 
@@ -257,13 +264,887 @@ def make_tx_figure(out_path: Path) -> None:
     plt.close(fig)
 
 
+def _detect_from_metric(
+    metric: np.ndarray, threshold: float, min_plateau: int
+) -> tuple[bool, int | None]:
+    """Exact vectorized equivalent of detect_packet()'s plateau scan on precomputed M(d)."""
+    if len(metric) < min_plateau:
+        return False, None
+    hits = (metric >= threshold).astype(np.int32)
+    run_sum = np.convolve(hits, np.ones(min_plateau, dtype=np.int32), mode="valid")
+    matches = np.flatnonzero(run_sum == min_plateau)
+    if len(matches) == 0:
+        return False, None
+    return True, int(matches[0])
+
+
+def _generate_stf_sweep_dataset(
+    snrs_db: np.ndarray,
+    window_lens: tuple[int, ...],
+    n_pkt_trials: int = 200,
+    n_noise_frames: int = 1000,
+    d0: int = 120,
+    trailing_zeros: int = 80,
+    noise_frame_len: int = 400,
+) -> dict:
+    """Precompute M(d) arrays once per (L, trial) for fast, consistent parameter sweeps."""
+    preamble = generate_preamble()
+    p_sig = float(np.mean(np.abs(preamble) ** 2))
+    clean = apply_timing_offset(preamble, leading_zeros=d0, trailing_zeros=trailing_zeros)
+    rng = np.random.default_rng(2026)
+
+    pkt_metrics: dict[tuple[int, float], list[np.ndarray]] = {}
+    for snr_db in snrs_db:
+        noisy_pkts = [
+            apply_awgn(clean, snr_db=float(snr_db), rng=rng, signal_power=p_sig)
+            for _ in range(n_pkt_trials)
+        ]
+        for win_len in window_lens:
+            pkt_metrics[(win_len, float(snr_db))] = [
+                stf_autocorrelation(rx, window_len=win_len)[1] for rx in noisy_pkts
+            ]
+
+    noise_frames = [
+        (rng.standard_normal(noise_frame_len) + 1j * rng.standard_normal(noise_frame_len))
+        / np.sqrt(2.0)
+        for _ in range(n_noise_frames)
+    ]
+    noise_metrics: dict[int, list[np.ndarray]] = {
+        win_len: [stf_autocorrelation(nf, window_len=win_len)[1] for nf in noise_frames]
+        for win_len in window_lens
+    }
+
+    return {
+        "clean": clean,
+        "p_sig": p_sig,
+        "d0": d0,
+        "snrs_db": snrs_db,
+        "n_pkt_trials": n_pkt_trials,
+        "n_noise_frames": n_noise_frames,
+        "pkt_metrics": pkt_metrics,
+        "noise_metrics": noise_metrics,
+    }
+
+
+def _eval_pd_and_start_stats(
+    metrics: list[np.ndarray],
+    d0: int,
+    win_len: int,
+    threshold: float,
+    min_plateau: int,
+) -> tuple[float, float, list[int]]:
+    """Return (valid P_D, premature noise-trigger rate, valid start_idx offsets from d0)."""
+    valid_hits = 0
+    premature_hits = 0
+    start_offsets: list[int] = []
+    valid_min = d0 - win_len
+    valid_max = d0 + 160 - win_len - N_STF_PERIOD
+
+    for m in metrics:
+        det, s_idx = _detect_from_metric(m, threshold=threshold, min_plateau=min_plateau)
+        if det and s_idx is not None:
+            if valid_min <= s_idx <= valid_max:
+                valid_hits += 1
+                start_offsets.append(s_idx - d0)
+            elif s_idx < valid_min:
+                premature_hits += 1
+    n = len(metrics)
+    return valid_hits / n, premature_hits / n, start_offsets
+
+
+def _eval_frame_pfa(
+    noise_metrics: list[np.ndarray], threshold: float, min_plateau: int
+) -> float:
+    fa = sum(
+        1 for m in noise_metrics if _detect_from_metric(m, threshold, min_plateau)[0]
+    )
+    return fa / len(noise_metrics)
+
+
+def _plot_pfa_with_zero_floor(
+    ax: plt.Axes,
+    x_vals: np.ndarray | list[float],
+    pfa_vals: list[float],
+    zero_floor: float,
+    label: str,
+    color: str,
+    marker: str = "o",
+) -> None:
+    """Plot P_FA on log y-axis, marking observed zeros with hollow downward triangles."""
+    x_arr = np.asarray(x_vals, dtype=np.float64)
+    y_arr = np.asarray(pfa_vals, dtype=np.float64)
+    pos = y_arr > 0
+    ax.semilogy(
+        x_arr[pos],
+        y_arr[pos],
+        marker=marker,
+        linewidth=1.5,
+        color=color,
+        label=label,
+    )
+    if np.any(~pos):
+        ax.semilogy(
+            x_arr[~pos],
+            np.full(int(np.sum(~pos)), zero_floor),
+            marker="v",
+            linestyle="None",
+            markersize=7,
+            markerfacecolor="white",
+            markeredgecolor=color,
+            markeredgewidth=1.4,
+            label=f"{label} (0 obs., <{zero_floor:.0e})",
+        )
+
+
+def make_stf_overview_figure(out_path: Path, data: dict) -> None:
+    d0 = data["d0"]
+    clean = data["clean"]
+    p_sig = data["p_sig"]
+    rng = np.random.default_rng(101)
+
+    _, m_clean, _, _ = stf_autocorrelation(clean, window_len=32)
+    _, m_10db, _, _ = stf_autocorrelation(
+        apply_awgn(clean, snr_db=10.0, rng=rng, signal_power=p_sig), window_len=32
+    )
+    _, m_5db, _, _ = stf_autocorrelation(
+        apply_awgn(clean, snr_db=5.0, rng=rng, signal_power=p_sig), window_len=32
+    )
+    _, m_0db, _, _ = stf_autocorrelation(
+        apply_awgn(clean, snr_db=0.0, rng=rng, signal_power=p_sig), window_len=32
+    )
+    det_10, start_10 = _detect_from_metric(m_10db, threshold=0.4, min_plateau=16)
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10.5, 7.2))
+    d_axis = np.arange(len(m_clean))
+
+    ax1.axvspan(d0, d0 + 113, color="#e8f4f8", label="Ideal STF plateau [120, 232] (113 samp)")
+    ax1.axvline(d0, color="#333333", linestyle=":", linewidth=1.0, label="True packet start d0 = 120")
+    ax1.axhline(0.4, color="#d62728", linestyle="--", linewidth=1.1, label="Chosen gamma = 0.40")
+    ax1.plot(d_axis, m_clean, linewidth=1.6, color="#1f77b4", label="Noiseless M(d)")
+    ax1.plot(d_axis, m_10db, linewidth=1.1, color="#2ca02c", alpha=0.9, label="SNR = 10 dB")
+    ax1.plot(d_axis, m_5db, linewidth=1.0, color="#ff7f0e", alpha=0.85, label="SNR = 5 dB")
+    ax1.plot(d_axis, m_0db, linewidth=0.85, color="#9467bd", alpha=0.75, label="SNR = 0 dB")
+    if det_10 and start_10 is not None:
+        ax1.scatter(
+            [start_10],
+            [m_10db[start_10]],
+            color="#d62728",
+            s=45,
+            zorder=6,
+            label=f"Detected start @10dB (d={start_10})",
+        )
+    ax1.set_title("STF Normalized Autocorrelation Metric M(d) (L = 32, N = 16)")
+    ax1.set_xlabel("Sample Index d")
+    ax1.set_ylabel("M(d)")
+    ax1.set_xlim(0, len(m_clean) - 1)
+    ax1.set_ylim(-0.03, 1.08)
+    ax1.grid(True, alpha=0.25)
+    ax1.legend(loc="upper right", fontsize=8, ncol=2)
+
+    # Bottom: Noise-only M(d) empirical PDF vs Beta(1, L-1) theory
+    m_grid = np.linspace(0.0, 0.55, 300)
+    colors = {16: "#d62728", 32: "#1f77b4", 48: "#2ca02c", 64: "#9467bd"}
+    for win_len in (16, 32, 48, 64):
+        samples = np.concatenate(data["noise_metrics"][win_len])
+        ax2.hist(
+            samples,
+            bins=45,
+            range=(0.0, 0.55),
+            density=True,
+            histtype="step",
+            linewidth=1.2,
+            alpha=0.65,
+            color=colors[win_len],
+            label=f"L={win_len} empirical (mean={np.mean(samples):.4f})",
+        )
+        pdf_theory = (win_len - 1) * np.power(np.maximum(1.0 - m_grid, 0.0), win_len - 2)
+        ax2.plot(
+            m_grid,
+            pdf_theory,
+            linestyle="--",
+            linewidth=1.3,
+            color=colors[win_len],
+            label=f"L={win_len} Beta(1,{win_len-1}) theory (1/L={1/win_len:.4f})",
+        )
+    ax2.axvline(0.4, color="#333333", linestyle=":", linewidth=1.2, label="Chosen gamma = 0.40")
+    ax2.set_title("Pure Complex AWGN Null Distribution of M(d): Empirical vs. Beta(1, L - 1)")
+    ax2.set_xlabel("M(d)")
+    ax2.set_ylabel("Probability Density")
+    ax2.set_xlim(0.0, 0.55)
+    ax2.grid(True, alpha=0.25)
+    ax2.legend(loc="upper right", fontsize=7.8, ncol=2)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+
+
+def make_window_len_sweep_figure(out_path: Path, data: dict) -> dict:
+    window_lens = (16, 32, 48, 64)
+    snrs = data["snrs_db"]
+    d0 = data["d0"]
+    thresh, min_plat = 0.4, 16
+    colors = {16: "#d62728", 32: "#1f77b4", 48: "#2ca02c", 64: "#9467bd"}
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.2))
+    ax_pd, ax_pfa, ax_plat, ax_off = axes.flat
+
+    summary: dict[int, dict] = {}
+    single_sample_pfa_emp = []
+    single_sample_pfa_thy = []
+    frame_pfa_list = []
+    offset_means = []
+    offset_stds = []
+
+    for win_len in window_lens:
+        pds = []
+        for snr_db in snrs:
+            pd_val, _, offs = _eval_pd_and_start_stats(
+                data["pkt_metrics"][(win_len, float(snr_db))],
+                d0=d0,
+                win_len=win_len,
+                threshold=thresh,
+                min_plateau=min_plat,
+            )
+            pds.append(pd_val)
+            if float(snr_db) == 10.0:
+                offset_means.append(float(np.mean(offs)))
+                offset_stds.append(float(np.std(offs)))
+        lbl = f"L = {win_len} (chosen)" if win_len == 32 else f"L = {win_len}"
+        ax_pd.plot(snrs, pds, marker="o", linewidth=2.2 if win_len == 32 else 1.5, color=colors[win_len], label=lbl)
+
+        all_noise = np.concatenate(data["noise_metrics"][win_len])
+        emp_single = float(np.mean(all_noise >= thresh))
+        thy_single = (1.0 - thresh) ** (win_len - 1)
+        f_pfa = _eval_frame_pfa(data["noise_metrics"][win_len], threshold=thresh, min_plateau=min_plat)
+        single_sample_pfa_emp.append(emp_single)
+        single_sample_pfa_thy.append(thy_single)
+        frame_pfa_list.append(f_pfa)
+
+        _, m_clean, _, _ = stf_autocorrelation(data["clean"], window_len=win_len)
+        plat_width = int(np.sum(m_clean > 0.999))
+        ax_plat.plot(
+            np.arange(len(m_clean)),
+            m_clean,
+            linewidth=2.0 if win_len == 32 else 1.4,
+            color=colors[win_len],
+            label=f"L={win_len} (plateau={plat_width})",
+        )
+
+        summary[win_len] = {
+            "pd_0db": pds[list(snrs).index(0.0)],
+            "pd_2db": pds[list(snrs).index(2.0)],
+            "pd_4db": pds[list(snrs).index(4.0)],
+            "pd_10db": pds[list(snrs).index(10.0)],
+            "single_pfa_emp": emp_single,
+            "single_pfa_thy": thy_single,
+            "frame_pfa": f_pfa,
+            "plateau_width": plat_width,
+            "offset_mean_10db": offset_means[-1],
+        }
+
+    ax_pd.set_title(f"Sweep 1: Detection Prob. vs. SNR (gamma={thresh:.2f}, K={min_plat})")
+    ax_pd.set_xlabel("SNR (dB)")
+    ax_pd.set_ylabel("Valid Detection Probability P_D")
+    ax_pd.set_ylim(-0.04, 1.05)
+    ax_pd.grid(True, alpha=0.25)
+    ax_pd.legend(loc="lower right", fontsize=8.5)
+
+    ax_pfa.semilogy(
+        window_lens,
+        single_sample_pfa_thy,
+        linestyle="--",
+        marker="s",
+        color="#333333",
+        label="Theory single-sample (1 - gamma)^(L-1)",
+    )
+    _plot_pfa_with_zero_floor(
+        ax_pfa, window_lens, single_sample_pfa_emp, zero_floor=1.4e-6,
+        label="Empirical single-sample P_FA", color="#ff7f0e", marker="o",
+    )
+    _plot_pfa_with_zero_floor(
+        ax_pfa, window_lens, frame_pfa_list, zero_floor=5e-4,
+        label=f"Empirical frame P_FA (K={min_plat})", color="#1f77b4", marker="^",
+    )
+    ax_pfa.axvline(32, color="#1f77b4", linestyle=":", linewidth=1.2, label="Chosen L = 32")
+    ax_pfa.set_title("False-Alarm Rate vs. Window Length L (Noise Only)")
+    ax_pfa.set_xlabel("Window Length L (samples)")
+    ax_pfa.set_ylabel("False-Alarm Probability (log scale)")
+    ax_pfa.set_xticks(list(window_lens))
+    ax_pfa.set_ylim(1e-16, 1.0)
+    ax_pfa.grid(True, which="both", alpha=0.22)
+    ax_pfa.legend(loc="lower left", fontsize=7.5)
+
+    ax_plat.axvline(d0, color="#333333", linestyle=":", linewidth=1.0, label="d0 = 120")
+    ax_plat.set_title("Noiseless Plateau Shape & Width (145 - L samples)")
+    ax_plat.set_xlabel("Sample Index d")
+    ax_plat.set_ylabel("M(d)")
+    ax_plat.set_xlim(40, 290)
+    ax_plat.set_ylim(-0.03, 1.08)
+    ax_plat.grid(True, alpha=0.25)
+    ax_plat.legend(loc="lower center", fontsize=8)
+
+    ax_off.errorbar(
+        window_lens,
+        offset_means,
+        yerr=offset_stds,
+        marker="o",
+        capsize=5,
+        linewidth=1.6,
+        color="#1f77b4",
+        label="Mean +/- std (SNR = 10 dB)",
+    )
+    ax_off.axvline(32, color="#1f77b4", linestyle=":", linewidth=1.2, label="Chosen L = 32")
+    ax_off.axhline(0.0, color="gray", linestyle=":", linewidth=1.0)
+    ax_off.set_title("Detected Start Offset (start_idx - d0) vs. L")
+    ax_off.set_xlabel("Window Length L (samples)")
+    ax_off.set_ylabel("Start Offset (samples relative to d0)")
+    ax_off.set_xticks(list(window_lens))
+    ax_off.grid(True, alpha=0.25)
+    ax_off.legend(loc="lower left", fontsize=8.5)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150)
+    plt.close(fig)
+    return summary
+
+
+def make_threshold_sweep_figure(out_path: Path, data: dict) -> dict:
+    thresholds = (0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80)
+    win_len = 32
+    min_plat = 16
+    snrs = data["snrs_db"]
+    d0 = data["d0"]
+    cmap = plt.cm.viridis(np.linspace(0.08, 0.92, len(thresholds)))
+
+    fig, (ax_pd, ax_pfa, ax_trade) = plt.subplots(1, 3, figsize=(13.5, 4.4))
+
+    pd_at_0db, pd_at_2db, pd_at_6db, prem_at_2db = [], [], [], []
+    pfa_k1, pfa_k16 = [], []
+    thy_single = [(1.0 - th) ** (win_len - 1) for th in thresholds]
+    summary: dict[float, dict] = {}
+
+    for idx, thresh in enumerate(thresholds):
+        pds = []
+        prems = []
+        for snr_db in snrs:
+            pd_val, prem_val, _ = _eval_pd_and_start_stats(
+                data["pkt_metrics"][(win_len, float(snr_db))],
+                d0=d0,
+                win_len=win_len,
+                threshold=thresh,
+                min_plateau=min_plat,
+            )
+            pds.append(pd_val)
+            prems.append(prem_val)
+
+        ax_pd.plot(snrs, pds, marker="o", markersize=4, linewidth=1.5, color=cmap[idx], label=f"gamma={thresh:.2f}")
+        pd_at_0db.append(pds[list(snrs).index(0.0)])
+        pd_at_2db.append(pds[list(snrs).index(2.0)])
+        pd_at_6db.append(pds[list(snrs).index(6.0)])
+        prem_at_2db.append(prems[list(snrs).index(2.0)])
+
+        f_k1 = _eval_frame_pfa(data["noise_metrics"][win_len], threshold=thresh, min_plateau=1)
+        f_k16 = _eval_frame_pfa(data["noise_metrics"][win_len], threshold=thresh, min_plateau=min_plat)
+        pfa_k1.append(f_k1)
+        pfa_k16.append(f_k16)
+        summary[thresh] = {
+            "pd_0db": pd_at_0db[-1],
+            "pd_2db": pd_at_2db[-1],
+            "pd_6db": pd_at_6db[-1],
+            "prem_2db": prem_at_2db[-1],
+            "pfa_k1": f_k1,
+            "pfa_k16": f_k16,
+        }
+
+    ax_pd.set_title(f"Sweep 2: Valid P_D vs. SNR (L={win_len}, K={min_plat})")
+    ax_pd.set_xlabel("SNR (dB)")
+    ax_pd.set_ylabel("Valid Detection Probability P_D")
+    ax_pd.set_ylim(-0.04, 1.05)
+    ax_pd.grid(True, alpha=0.25)
+    ax_pd.legend(loc="lower right", fontsize=7.8)
+
+    ax_pfa.semilogy(
+        thresholds, thy_single, linestyle="--", marker="s", markersize=4,
+        color="#333333", label="Theory single-sample (1-gamma)^31",
+    )
+    _plot_pfa_with_zero_floor(
+        ax_pfa, list(thresholds), pfa_k1, zero_floor=5e-4,
+        label="Frame P_FA (K=1)", color="#ff7f0e", marker="o",
+    )
+    _plot_pfa_with_zero_floor(
+        ax_pfa, list(thresholds), pfa_k16, zero_floor=5e-4,
+        label=f"Frame P_FA (K={min_plat})", color="#1f77b4", marker="^",
+    )
+    ax_pfa.axvline(0.40, color="#1f77b4", linestyle=":", linewidth=1.3, label="Chosen gamma = 0.40")
+    ax_pfa.set_title("Noise-Only Frame P_FA vs. Threshold")
+    ax_pfa.set_xlabel("Threshold gamma")
+    ax_pfa.set_ylabel("Probability (log scale)")
+    ax_pfa.set_ylim(1e-22, 2.0)
+    ax_pfa.grid(True, which="both", alpha=0.22)
+    ax_pfa.legend(loc="lower left", fontsize=7.3)
+
+    ax_trade.axvspan(0.35, 0.50, color="#e8f4f8", alpha=0.9, label="Balanced region (0.35-0.50)")
+    ax_trade.axvline(0.40, color="#1f77b4", linestyle="--", linewidth=1.3, label="Chosen gamma = 0.40")
+    ax_trade.plot(thresholds, pd_at_6db, marker="o", linewidth=1.6, color="#2ca02c", label="Valid P_D @ 6 dB")
+    ax_trade.plot(thresholds, pd_at_2db, marker="s", linewidth=1.6, color="#1f77b4", label="Valid P_D @ 2 dB")
+    ax_trade.plot(thresholds, pd_at_0db, marker="^", linewidth=1.6, color="#9467bd", label="Valid P_D @ 0 dB")
+    ax_trade.plot(thresholds, pfa_k16, marker="x", linestyle="--", linewidth=1.5, color="#d62728", label="Frame P_FA (K=16)")
+    ax_trade.plot(thresholds, prem_at_2db, marker="d", linestyle=":", linewidth=1.4, color="#ff7f0e", label="Premature trigger @ 2 dB")
+    ax_trade.set_title("Sensitivity vs. False Alarms")
+    ax_trade.set_xlabel("Threshold gamma")
+    ax_trade.set_ylabel("Probability")
+    ax_trade.set_ylim(-0.04, 1.05)
+    ax_trade.grid(True, alpha=0.25)
+    ax_trade.legend(loc="center right", fontsize=7.2)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return summary
+
+
+def make_min_plateau_sweep_figure(out_path: Path, data: dict) -> dict:
+    plateaus_pd = (1, 4, 8, 16, 32, 48, 64, 96)
+    plateaus_pfa = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96)
+    win_len = 32
+    chosen_thresh = 0.40
+    snrs = data["snrs_db"]
+    d0 = data["d0"]
+    cmap = plt.cm.plasma(np.linspace(0.08, 0.88, len(plateaus_pd)))
+
+    fig, (ax_pd, ax_pfa, ax_lat) = plt.subplots(1, 3, figsize=(13.8, 4.6))
+    summary: dict[int, dict] = {}
+    confirm_offsets = []
+    remaining_stf = []
+
+    for idx, min_plat in enumerate(plateaus_pd):
+        pds = []
+        for snr_db in snrs:
+            pd_val, _, offs = _eval_pd_and_start_stats(
+                data["pkt_metrics"][(win_len, float(snr_db))],
+                d0=d0,
+                win_len=win_len,
+                threshold=chosen_thresh,
+                min_plateau=min_plat,
+            )
+            pds.append(pd_val)
+            if float(snr_db) == 10.0:
+                mean_start = float(np.mean(offs))
+                last_used = mean_start + min_plat - 1 + win_len + N_STF_PERIOD - 1
+                confirm_offsets.append(last_used)
+                remaining_stf.append(max(0.0, 160.0 - last_used))
+        lbl = f"K={min_plat} (chosen)" if min_plat == 16 else f"K={min_plat}"
+        ax_pd.plot(
+            snrs, pds, marker="o", markersize=4,
+            linewidth=2.2 if min_plat == 16 else 1.4,
+            color=cmap[idx], label=lbl,
+        )
+
+        summary[min_plat] = {
+            "pd_0db": pds[list(snrs).index(0.0)],
+            "pd_2db": pds[list(snrs).index(2.0)],
+            "pd_4db": pds[list(snrs).index(4.0)],
+            "pd_10db": pds[list(snrs).index(10.0)],
+            "pfa_g12": _eval_frame_pfa(data["noise_metrics"][win_len], 0.12, min_plat),
+            "pfa_g16": _eval_frame_pfa(data["noise_metrics"][win_len], 0.16, min_plat),
+            "pfa_g20": _eval_frame_pfa(data["noise_metrics"][win_len], 0.20, min_plat),
+            "pfa_g40": _eval_frame_pfa(data["noise_metrics"][win_len], chosen_thresh, min_plat),
+            "confirm_sample": confirm_offsets[-1],
+            "remaining_stf": remaining_stf[-1],
+        }
+
+    ax_pd.set_title(f"Sweep 3: Valid P_D vs. SNR (L={win_len}, gamma={chosen_thresh:.2f})")
+    ax_pd.set_xlabel("SNR (dB)")
+    ax_pd.set_ylabel("Valid Detection Probability P_D")
+    ax_pd.set_ylim(-0.04, 1.05)
+    ax_pd.grid(True, alpha=0.25)
+    ax_pd.legend(loc="lower right", fontsize=7.6)
+
+    # Panel 2: Clear multi-decade waterfall of Frame P_FA vs. K on log2 x-axis
+    zero_floor = 5e-4
+    x_pfa = np.asarray(plateaus_pfa, dtype=np.float64)
+    stress_curves = (
+        (0.12, "#d62728", "o", "gamma = 0.12 (stress)"),
+        (0.16, "#ff7f0e", "s", "gamma = 0.16 (stress)"),
+        (0.20, "#9467bd", "D", "gamma = 0.20 (stress)"),
+        (0.40, "#1f77b4", "^", "gamma = 0.40 (chosen)"),
+    )
+    for thresh, color, marker, lbl in stress_curves:
+        y_vals = np.array(
+            [_eval_frame_pfa(data["noise_metrics"][win_len], thresh, k) for k in plateaus_pfa],
+            dtype=np.float64,
+        )
+        pos = y_vals > 0
+        if np.any(pos):
+            ax_pfa.semilogy(
+                x_pfa[pos], y_vals[pos], marker=marker, markersize=5,
+                linewidth=1.7, color=color, label=lbl,
+            )
+        else:
+            # Plot a flat floor line only for the chosen threshold so its safety margin is visible
+            ax_pfa.semilogy(
+                x_pfa, np.full_like(x_pfa, zero_floor), linestyle=":",
+                linewidth=1.2, color=color, label=f"{lbl} (<5e-4)",
+            )
+        if np.any(~pos):
+            # Connect the last positive point down to the zero-observation floor with a dashed tail
+            if np.any(pos):
+                last_pos = int(np.flatnonzero(pos)[-1])
+                if last_pos + 1 < len(x_pfa):
+                    ax_pfa.semilogy(
+                        [x_pfa[last_pos], x_pfa[last_pos + 1]],
+                        [y_vals[last_pos], zero_floor],
+                        linestyle=":", linewidth=1.1, color=color, alpha=0.7,
+                    )
+            ax_pfa.semilogy(
+                x_pfa[~pos], np.full(int(np.sum(~pos)), zero_floor),
+                marker="v", linestyle="None", markersize=6.5,
+                markerfacecolor="white", markeredgecolor=color, markeredgewidth=1.3,
+            )
+
+    ax_pfa.semilogy(
+        [], [], marker="v", linestyle="None", markersize=6.5,
+        markerfacecolor="white", markeredgecolor="#333333", markeredgewidth=1.3,
+        label="Hollow marker: 0 obs. (< 5e-4)",
+    )
+    ax_pfa.axvline(16, color="#1f77b4", linestyle="--", linewidth=1.3, label="Chosen K = 16")
+    ax_pfa.set_xscale("log", base=2)
+    xtick_vals = [1, 2, 4, 8, 16, 32, 64, 96]
+    ax_pfa.xaxis.set_major_locator(FixedLocator(xtick_vals))
+    ax_pfa.xaxis.set_major_formatter(FixedFormatter([str(v) for v in xtick_vals]))
+    ax_pfa.xaxis.set_minor_locator(FixedLocator([]))
+    ax_pfa.set_title("Noise-Only Frame P_FA vs. min_plateau K")
+    ax_pfa.set_xlabel("min_plateau K (samples, log2 scale)")
+    ax_pfa.set_ylabel("Frame P_FA (log scale)")
+    ax_pfa.set_ylim(2.5e-4, 1.3)
+    ax_pfa.grid(True, which="both", alpha=0.22)
+    ax_pfa.legend(loc="upper right", fontsize=7.3)
+
+    ax_lat.plot(plateaus_pd, confirm_offsets, marker="o", linewidth=1.6, color="#1f77b4", label="Samples into STF at confirm")
+    ax_lat.plot(plateaus_pd, remaining_stf, marker="s", linewidth=1.6, color="#2ca02c", label="Remaining STF before LTF")
+    ax_lat.axvline(16, color="#1f77b4", linestyle="--", linewidth=1.3, label="Chosen K = 16")
+    ax_lat.axhline(160, color="gray", linestyle=":", linewidth=1.0, label="STF end (160 samples)")
+    ax_lat.set_title("Latency vs. STF Budget (10 dB)")
+    ax_lat.set_xlabel("min_plateau K (samples)")
+    ax_lat.set_ylabel("Samples relative to packet start d0")
+    ax_lat.set_xticks([1, 8, 16, 32, 48, 64, 96])
+    ax_lat.grid(True, alpha=0.25)
+    ax_lat.legend(loc="center right", fontsize=7.5)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return summary
+
+
+def make_coarse_cfo_verification_figure(out_path: Path) -> dict:
+    d0 = 120
+    preamble = generate_preamble()
+    p_sig = float(np.mean(np.abs(preamble) ** 2))
+    clean = apply_timing_offset(preamble, leading_zeros=d0, trailing_zeros=80)
+
+    fig = plt.figure(figsize=(11.5, 8.4))
+    gs = GridSpec(2, 2, figure=fig, height_ratios=[1.05, 1.0], hspace=0.38, wspace=0.28)
+
+    # Panel 1 (top, full width): Linearity & wrap-around curve (-1000 to +1000 kHz)
+    ax_wrap = fig.add_subplot(gs[0, :])
+    true_khz = np.arange(-1000.0, 1001.0, 5.0)
+    est_khz = np.empty_like(true_khz)
+    for idx, f_khz in enumerate(true_khz):
+        rx = apply_cfo(clean, cfo_hz=float(f_khz * 1e3), fs=FS)
+        p, _, _, _ = stf_autocorrelation(rx)
+        det, s_idx, _ = detect_packet(rx)
+        assert det and s_idx is not None
+        est_khz[idx] = estimate_coarse_cfo(p, s_idx) / 1e3
+
+    # Break lines at wrap discontinuities (+-625 kHz) so no vertical jump strokes appear
+    plot_x: list[float] = []
+    plot_y: list[float] = []
+    for i, (xv, yv) in enumerate(zip(true_khz, est_khz)):
+        if i > 0 and abs(yv - est_khz[i - 1]) > 500.0:
+            plot_x.append(np.nan)
+            plot_y.append(np.nan)
+        plot_x.append(float(xv))
+        plot_y.append(float(yv))
+
+    ax_wrap.axvspan(-625.0, 625.0, color="#e8f4f8", alpha=0.9, label="Unambiguous range [-625, +625] kHz")
+    ax_wrap.axvline(-625.0, color="#555555", linestyle=":", linewidth=1.1)
+    ax_wrap.axvline(625.0, color="#555555", linestyle=":", linewidth=1.1)
+    ax_wrap.plot([-1000.0, 1000.0], [-1000.0, 1000.0], linestyle=":", linewidth=1.0, color="#999999")
+    ax_wrap.plot([-625.0, 625.0], [-625.0, 625.0], linestyle="--", linewidth=1.3, color="#333333", label="Ideal y = x")
+    ax_wrap.plot(plot_x, plot_y, linewidth=2.0, color="#1f77b4", label="estimate_coarse_cfo() (avg_len=32)")
+
+    in_pts = np.array([-600.0, -400.0, -250.0, 0.0, 250.0, 400.0, 600.0])
+    out_pts = np.array([-800.0, -700.0, 700.0, 800.0])
+    in_est = [estimate_coarse_cfo(stf_autocorrelation(apply_cfo(clean, f * 1e3, FS))[0], detect_packet(apply_cfo(clean, f * 1e3, FS))[1]) / 1e3 for f in in_pts]
+    out_est = [estimate_coarse_cfo(stf_autocorrelation(apply_cfo(clean, f * 1e3, FS))[0], detect_packet(apply_cfo(clean, f * 1e3, FS))[1]) / 1e3 for f in out_pts]
+    ax_wrap.scatter(in_pts, in_est, color="#2ca02c", s=38, zorder=5, label="In-range test points")
+    ax_wrap.scatter(out_pts, out_est, color="#d62728", marker="D", s=38, zorder=5, label="Aliased out-of-range points")
+
+    ax_wrap.annotate(
+        "+700 kHz -> -550 kHz\n(aliases by -1250 kHz)",
+        xy=(700.0, -550.0), xytext=(645.0, -180.0),
+        fontsize=8, color="#b2182b",
+        arrowprops={"arrowstyle": "->", "color": "#b2182b", "lw": 1.0},
+    )
+    ax_wrap.annotate(
+        "-700 kHz -> +550 kHz\n(aliases by +1250 kHz)",
+        xy=(-700.0, 550.0), xytext=(-605.0, 200.0),
+        fontsize=8, color="#b2182b",
+        arrowprops={"arrowstyle": "->", "color": "#b2182b", "lw": 1.0},
+    )
+    ax_wrap.set_title("Coarse CFO Estimator Linearity & Wrap-Around Behavior (fs = 20 MHz, N = 16)")
+    ax_wrap.set_xlabel("True Applied CFO (kHz)")
+    ax_wrap.set_ylabel("Estimated Coarse CFO (kHz)")
+    ax_wrap.set_xlim(-1020.0, 1020.0)
+    ax_wrap.set_ylim(-730.0, 860.0)
+    ax_wrap.grid(True, alpha=0.25)
+    ax_wrap.legend(loc="upper left", fontsize=8, ncol=3)
+
+    # Panel 2 (bottom-left): Unwrapped phase error before vs. after NCO compensation
+    ax_phase = fig.add_subplot(gs[1, 0])
+    n_pre = np.arange(len(preamble))
+    phase_cases = [
+        (250_000.0, "#1f77b4", "+250 kHz"),
+        (-400_000.0, "#2ca02c", "-400 kHz"),
+        (600_000.0, "#9467bd", "+600 kHz"),
+        (700_000.0, "#d62728", "+700 kHz (aliased)"),
+    ]
+    for f_hz, color, lbl in phase_cases:
+        rx = apply_cfo(clean, cfo_hz=f_hz, fs=FS)
+        p, _, _, _ = stf_autocorrelation(rx)
+        _, s_idx, _ = detect_packet(rx)
+        assert s_idx is not None
+        cfo_hat = estimate_coarse_cfo(p, s_idx)
+        rx_comp = compensate_cfo(rx, cfo_hat, fs=FS)
+
+        ph_before = np.unwrap(np.angle(rx[d0 : d0 + 320] * np.conj(preamble)))
+        ph_after = np.unwrap(np.angle(rx_comp[d0 : d0 + 320] * np.conj(preamble)))
+        ph_before = (ph_before - ph_before[0]) / np.pi
+        ph_after = (ph_after - ph_after[0]) / np.pi
+        ax_phase.plot(n_pre, ph_before, linestyle="--", linewidth=1.2, alpha=0.7, color=color, label=f"{lbl} before")
+        ax_phase.plot(n_pre, ph_after, linestyle="-", linewidth=1.8, color=color, label=f"{lbl} after")
+
+    ax_phase.axhline(0.0, color="#333333", linewidth=0.9, alpha=0.6)
+    ax_phase.set_title("Relative Phase Drift Over 320-Sample Preamble")
+    ax_phase.set_xlabel("Preamble Sample Index (n - d0)")
+    ax_phase.set_ylabel("Phase Drift (multiples of pi rad)")
+    ax_phase.set_xlim(0, 319)
+    ax_phase.grid(True, alpha=0.25)
+    ax_phase.legend(loc="upper left", fontsize=7.0, ncol=2)
+
+    # Panel 3 (bottom-right): Pre- vs. Post-Compensation |CFO| at 10 dB AWGN
+    ax_res = fig.add_subplot(gs[1, 1])
+    cfo_test_khz = np.array([-600, -400, -250, -50, 0, 50, 250, 400, 600], dtype=np.float64)
+    rng = np.random.default_rng(314)
+    n_trials = 50
+    residual_rmse_khz = []
+    for f_khz in cfo_test_khz:
+        errs = []
+        sig_cfo = apply_cfo(clean, cfo_hz=float(f_khz * 1e3), fs=FS)
+        for _ in range(n_trials):
+            rx = apply_awgn(sig_cfo, snr_db=10.0, rng=rng, signal_power=p_sig)
+            p, _, _, _ = stf_autocorrelation(rx)
+            det, s_idx, _ = detect_packet(rx)
+            assert det and s_idx is not None
+            est_hz = estimate_coarse_cfo(p, s_idx)
+            errs.append((f_khz * 1e3 - est_hz) / 1e3)
+        residual_rmse_khz.append(float(np.sqrt(np.mean(np.square(errs)))))
+
+    x_pos = np.arange(len(cfo_test_khz))
+    init_abs = np.abs(cfo_test_khz)
+    # Clip 0 kHz bar height at floor 0.5 kHz just for log-axis visibility and label it
+    init_plot = np.where(init_abs > 0.0, init_abs, 0.5)
+    w = 0.36
+    ax_res.bar(x_pos - w / 2, init_plot, width=w, color="#8fbce6", edgecolor="#1f77b4", label="Initial |CFO|")
+    ax_res.bar(x_pos + w / 2, residual_rmse_khz, width=w, color="#fdae6b", edgecolor="#d62728", label="Residual RMSE @ 10 dB")
+    ax_res.axhline(156.25, color="#2ca02c", linestyle="--", linewidth=1.3, label="Task 4 LTF fine range (156.25 kHz)")
+    zero_idx = int(np.where(cfo_test_khz == 0)[0][0])
+    ax_res.text(zero_idx - w / 2, 0.62, "0", ha="center", va="bottom", fontsize=7.5, color="#1f77b4", fontweight="bold")
+
+    ax_res.set_yscale("log")
+    ax_res.set_ylim(0.5, 4500.0)
+    ax_res.set_xticks(x_pos)
+    ax_res.set_xticklabels([f"{int(v):+d}" if v != 0 else "0" for v in cfo_test_khz], fontsize=8)
+    ax_res.set_title("Initial |CFO| vs. Residual Error @ 10 dB AWGN")
+    ax_res.set_xlabel("True Applied CFO (kHz)")
+    ax_res.set_ylabel("Frequency Magnitude / RMSE (kHz, log)")
+    ax_res.grid(True, which="both", alpha=0.22)
+    ax_res.legend(loc="upper right", fontsize=7.5)
+
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    max_in_err = float(np.max(np.abs(np.array(in_est) - in_pts)))
+    return {
+        "max_noiseless_inrange_err_hz": max_in_err * 1e3,
+        "wrap_700_khz": float(out_est[2]),
+        "residual_rmse_10db_khz": dict(zip(cfo_test_khz.astype(int).tolist(), residual_rmse_khz)),
+    }
+
+
+def make_coarse_cfo_awgn_sweep_figure(out_path: Path) -> dict:
+    d0 = 120
+    preamble = generate_preamble()
+    p_sig = float(np.mean(np.abs(preamble) ** 2))
+    clean = apply_timing_offset(preamble, leading_zeros=d0, trailing_zeros=80)
+    true_cfo = 250_000.0
+    clean_cfo = apply_cfo(clean, cfo_hz=true_cfo, fs=FS)
+
+    snrs = np.array([0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0, 24.0])
+    avg_lens_snr = (1, 16, 32, 64)
+    avg_lens_trade = (1, 4, 8, 16, 32, 48, 64, 80, 96)
+    rng = np.random.default_rng(2026)
+
+    # Precompute detected packets per SNR (use 500 trials at 0 dB so enough packets trigger)
+    detected_by_snr: dict[float, list[tuple[np.ndarray, int]]] = {}
+    for snr_db in snrs:
+        n_trials = 500 if snr_db == 0.0 else 200
+        trials: list[tuple[np.ndarray, int]] = []
+        for _ in range(n_trials):
+            rx = apply_awgn(clean_cfo, snr_db=float(snr_db), rng=rng, signal_power=p_sig)
+            p, _, _, _ = stf_autocorrelation(rx)
+            det, s_idx, _ = detect_packet(rx)
+            if det and s_idx is not None and (d0 - 32 <= s_idx <= d0 + 112):
+                trials.append((p, s_idx))
+        detected_by_snr[float(snr_db)] = trials
+
+    fig, (ax_snr, ax_avg) = plt.subplots(1, 2, figsize=(12.6, 4.8))
+    colors = {1: "#d62728", 16: "#ff7f0e", 32: "#1f77b4", 64: "#2ca02c"}
+
+    rmse_by_avg: dict[int, list[float]] = {}
+    max_err_32: list[float] = []
+    for avg_len in avg_lens_snr:
+        rmses = []
+        for snr_db in snrs:
+            errs = [
+                (estimate_coarse_cfo(p, s_idx, offset=32, avg_len=avg_len) - true_cfo) / 1e3
+                for p, s_idx in detected_by_snr[float(snr_db)]
+            ]
+            rmses.append(float(np.sqrt(np.mean(np.square(errs)))))
+            if avg_len == 32:
+                max_err_32.append(float(np.max(np.abs(errs))))
+        rmse_by_avg[avg_len] = rmses
+        lbl = f"avg_len = {avg_len} (chosen)" if avg_len == 32 else f"avg_len = {avg_len}"
+        ax_snr.semilogy(
+            snrs,
+            rmses,
+            marker="o",
+            markersize=4.5,
+            linewidth=2.2 if avg_len == 32 else 1.5,
+            color=colors[avg_len],
+            label=lbl,
+        )
+
+    ax_snr.axhline(156.25, color="#333333", linestyle="--", linewidth=1.2, label="Task 4 LTF fine limit (156.25 kHz)")
+    ax_snr.set_title("Coarse CFO RMSE vs. SNR (End-to-End STF Detect -> P(d) Reuse)")
+    ax_snr.set_xlabel("SNR (dB)")
+    ax_snr.set_ylabel("CFO Estimation RMSE (kHz, log scale)")
+    ax_snr.set_xticks(snrs)
+    ax_snr.set_ylim(0.35, 300.0)
+    ax_snr.grid(True, which="both", alpha=0.22)
+    ax_snr.legend(loc="upper right", fontsize=8)
+
+    # Panel 2: avg_len trade-off at 2, 6, 10 dB + late-trigger STF safety margin
+    trade_snrs = [(2.0, "#9467bd", "s"), (6.0, "#ff7f0e", "^"), (10.0, "#1f77b4", "o")]
+    trade_summary: dict[float, dict[int, float]] = {}
+    for snr_db, color, marker in trade_snrs:
+        vals = []
+        for avg_len in avg_lens_trade:
+            errs = [
+                (estimate_coarse_cfo(p, s_idx, offset=32, avg_len=avg_len) - true_cfo) / 1e3
+                for p, s_idx in detected_by_snr[snr_db]
+            ]
+            vals.append(float(np.sqrt(np.mean(np.square(errs)))))
+        trade_summary[snr_db] = dict(zip(avg_lens_trade, vals))
+        ax_avg.plot(
+            avg_lens_trade, vals, marker=marker, markersize=5,
+            linewidth=1.7, color=color, label=f"RMSE @ {int(snr_db)} dB (kHz)",
+        )
+
+    ax_avg.axvline(32, color="#1f77b4", linestyle="--", linewidth=1.3, label="Chosen avg_len = 32")
+    ax_avg.set_title("Coherent P(d) Averaging Length Trade-Off (offset = 32)")
+    ax_avg.set_xlabel("Coherent Sum Length avg_len (samples)")
+    ax_avg.set_ylabel("CFO Estimation RMSE (kHz)")
+    ax_avg.set_xticks(list(avg_lens_trade))
+    ax_avg.set_ylim(0.0, max(trade_summary[2.0].values()) * 1.28)
+    ax_avg.grid(True, alpha=0.25)
+
+    # Twin axis: how late start_idx can trigger past d0 before P(d) spills into LTF GI2
+    # Clean STF P(d) plateau ends at d0 + 112 (len 113 -> last index d0+112).
+    # With eval_end = start_idx + 32 + avg_len - 1 <= d0 + 112 -> start_idx - d0 <= 81 - avg_len.
+    ax_margin = ax_avg.twinx()
+    margins = [max(0, 81 - a) for a in avg_lens_trade]
+    ax_margin.plot(
+        avg_lens_trade, margins, linestyle=":", marker="d", markersize=4.5,
+        linewidth=1.5, color="#2ca02c", label="Late-trigger STF margin (samples)",
+    )
+    ax_margin.set_ylabel("Late-Trigger Safety Margin (samples)", color="#2ca02c")
+    ax_margin.tick_params(axis="y", labelcolor="#2ca02c")
+    ax_margin.set_ylim(-3.0, 95.0)
+
+    lines1, labels1 = ax_avg.get_legend_handles_labels()
+    lines2, labels2 = ax_margin.get_legend_handles_labels()
+    ax_avg.legend(lines1 + lines2, labels1 + labels2, loc="upper right", fontsize=7.6)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "snrs": snrs.tolist(),
+        "det_counts": {float(s): len(detected_by_snr[float(s)]) for s in snrs},
+        "rmse_by_avg": rmse_by_avg,
+        "max_err_32": max_err_32,
+        "trade_summary": trade_summary,
+    }
+
+
 def main() -> None:
     fig_dir = ROOT / "docs" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
     make_preamble_figure(fig_dir / "fig1_preamble_waveforms.png")
     make_channel_figure(fig_dir / "fig2_channel_impairments.png")
     make_tx_figure(fig_dir / "fig3_tx_constellations_and_packet.png")
+
+    snrs_db = np.array([-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0])
+    sweep_data = _generate_stf_sweep_dataset(
+        snrs_db=snrs_db,
+        window_lens=(16, 32, 48, 64),
+        n_pkt_trials=200,
+        n_noise_frames=2000,
+    )
+    make_stf_overview_figure(fig_dir / "fig4_stf_metric_overview.png", sweep_data)
+    s_len = make_window_len_sweep_figure(fig_dir / "fig4a_sweep_window_len.png", sweep_data)
+    s_thr = make_threshold_sweep_figure(fig_dir / "fig4b_sweep_threshold.png", sweep_data)
+    s_plt = make_min_plateau_sweep_figure(fig_dir / "fig4c_sweep_min_plateau.png", sweep_data)
+    s_cfo = make_coarse_cfo_verification_figure(fig_dir / "fig5_coarse_cfo_verification.png")
+    s_cfo_awgn = make_coarse_cfo_awgn_sweep_figure(fig_dir / "fig5a_coarse_cfo_awgn_sweep.png")
+
     print("Generated figures in", fig_dir)
+    print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
+    for k, v in s_len.items():
+        print(f"L={k:2d} | plat={v['plateau_width']:3d} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@4dB={v['pd_4db']:.3f} PD@10dB={v['pd_10db']:.3f} | single_PFA(emp/thy)={v['single_pfa_emp']:.2e}/{v['single_pfa_thy']:.2e} | frame_PFA={v['frame_pfa']:.4f} | off@10dB={v['offset_mean_10db']:+.1f}")
+    print("\n--- Sweep 2: threshold gamma (L=32, K=16) ---")
+    for k, v in s_thr.items():
+        print(f"gamma={k:.2f} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@6dB={v['pd_6db']:.3f} | prem@2dB={v['prem_2db']:.3f} | PFA(K=1)={v['pfa_k1']:.4f} | PFA(K=16)={v['pfa_k16']:.4f}")
+    print("\n--- Sweep 3: min_plateau K (L=32, gamma=0.40) ---")
+    for k, v in s_plt.items():
+        print(f"K={k:2d} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@4dB={v['pd_4db']:.3f} PD@10dB={v['pd_10db']:.3f} | PFA(g=0.12/0.16/0.20/0.40)={v['pfa_g12']:.4f}/{v['pfa_g16']:.4f}/{v['pfa_g20']:.4f}/{v['pfa_g40']:.4f} | confirm_samp={v['confirm_sample']:.1f} | rem_STF={v['remaining_stf']:.1f}")
+    print("\n--- Task 2: Coarse CFO Verification ---")
+    print(f"Max noiseless in-range err = {s_cfo['max_noiseless_inrange_err_hz']:.3e} Hz | +700 kHz est = {s_cfo['wrap_700_khz']:+.2f} kHz")
+    print("10 dB residual RMSE (kHz):", {k: round(v, 3) for k, v in s_cfo["residual_rmse_10db_khz"].items()})
+    print("\n--- Task 2: Coarse CFO AWGN Sweep (250 kHz true CFO) ---")
+    for idx, snr_val in enumerate(s_cfo_awgn["snrs"]):
+        print(
+            f"SNR={snr_val:4.1f} dB (n_det={s_cfo_awgn['det_counts'][snr_val]:3d}) | "
+            f"RMSE avg1={s_cfo_awgn['rmse_by_avg'][1][idx]:5.2f} kHz | "
+            f"avg16={s_cfo_awgn['rmse_by_avg'][16][idx]:5.2f} kHz | "
+            f"avg32={s_cfo_awgn['rmse_by_avg'][32][idx]:5.2f} kHz (max={s_cfo_awgn['max_err_32'][idx]:5.2f} kHz) | "
+            f"avg64={s_cfo_awgn['rmse_by_avg'][64][idx]:5.2f} kHz"
+        )
+    print("Trade-off RMSE @2/6/10 dB:", {s: {k: round(v, 2) for k, v in d.items()} for s, d in s_cfo_awgn["trade_summary"].items()})
 
 
 if __name__ == "__main__":
