@@ -70,8 +70,8 @@ flowchart LR
 
 | Milestone | Scope | Verification Target | Status |
 |---|---|---|---|
-| **M1 — Packet Generator & Channel** | `constants.py`, `preamble.py`, `channel.py`, `coding.py`, `tx.py` | IEEE 802.11a Annex G Tables G.3 (STF), G.6 (LTF), G.7–G.24 (Frame) | **Complete** (`16/16` passing: `preamble` 3/3, `channel` 4/4, `coding` 5/5, `tx` 4/4) |
-| **M2 — Sync Front-End** | STF packet detection, Coarse CFO ($\pm 625\text{ kHz}$), optional AGC | False-alarm / missed-detection tests, CFO wrap-around & AWGN accuracy | **Complete** (`25/25` suite passing; optional AGC deferred until post-project) |
+| **M1 — Packet Generator & Channel** | `constants.py`, `preamble.py`, `channel.py`, `coding.py`, `tx.py` | IEEE 802.11a Annex G Tables G.3 (STF), G.6 (LTF), G.7–G.24 (Frame) | **Complete** (`20/20` passing: `preamble` 3/3, `channel` 8/8, `coding` 5/5, `tx` 4/4) |
+| **M2 — Sync Front-End** | STF packet detection, Coarse CFO ($\pm 625\text{ kHz}$), optional AGC | False-alarm / missed-detection tests, CFO wrap-around & AWGN accuracy | **Complete** (`9/9` sync tests; `29/29` suite passing; optional AGC deferred until post-project) |
 | **M3 — Fine Sync & Timing** | LTF cross-correlation timing, Fine CFO ($\pm 156.25\text{ kHz}$), CP symbol timing | Sample-accurate boundary detection & multipath FFT window analysis | Planned |
 | **M4 — Channel Est. & Decoding** | LTF $\widehat{H}[k]$, ZF/MMSE equalization, pilot tracking, Viterbi & descrambler | Multipath constellation recovery & error-free bit decoding | Planned |
 | **M5 — System Integration (Phase II)** | End-to-end 9-stage chain & 7 system-level impairment tests | BER vs. SNR curves + 95% confidence upper bounds | Planned |
@@ -87,13 +87,13 @@ flowchart LR
 │   ├── __init__.py
 │   ├── constants.py          # 802.11a timing/FFT/rate tables, STF/LTF/pilot sequences, IFFT bin mapper
 │   ├── preamble.py           # generate_stf(), generate_ltf(), and generate_preamble()
-│   ├── channel.py            # Baseband channel impairments (timing offset, CFO, multipath FIR, AWGN)
+│   ├── channel.py            # Baseband channel impairments (+ apply_gain, phase_rad, Phase 2 generate_rayleigh_taps)
 │   ├── coding.py             # SIGNAL header, scrambler, DATA framing, K=7 conv. encoder & two-step interleaver
 │   ├── tx.py                 # Constellation mapper, pilot insertion, IFFT/CP & full PPDU packet generator
 │   └── sync.py               # STF packet detection (Task 1) & coarse CFO est./NCO comp. (Task 2)
 ├── tests/
 │   ├── test_preamble.py      # Unit tests verified against IEEE 802.11a-1999 Annex G (Tables G.3 & G.6)
-│   ├── test_channel.py       # Unit tests for timing offset, CFO, multipath FIR, and AWGN SNR/reproducibility
+│   ├── test_channel.py       # Unit tests for timing, gain, CFO (+ phase), multipath, AWGN, validation & Rayleigh PDP
 │   ├── test_coding.py        # Unit tests vs. Annex G Tables G.7-G.9 & G.15-G.21
 │   ├── test_tx.py            # Unit tests vs. Tables 81-85 & Annex G Tables G.10-G.12, G.22-G.24 (all 8 rates)
 │   └── test_sync.py          # Unit tests for STF detection, L/gamma/K sweeps, coarse CFO & NCO compensation
@@ -102,7 +102,8 @@ flowchart LR
 ├── docs/
 │   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig5a)
 │   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
-│   └── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
+│   ├── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
+│   └── channel_enhancements_diff.md  # Conceptual diff & summary of channel module enhancements
 ├── PROGRESS.md               # Granular session state, checklist, and next implementation steps
 ├── CIE_478_Project_Fall_2026.pdf
 ├── 802.11a.pdf

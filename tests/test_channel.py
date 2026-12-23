@@ -5,7 +5,14 @@ Covers timing offset, CFO sign convention, multipath FIR convolution, and AWGN.
 
 import numpy as np
 import pytest
-from ofdm.channel import apply_awgn, apply_cfo, apply_multipath, apply_timing_offset
+from ofdm.channel import (
+    apply_awgn,
+    apply_cfo,
+    apply_gain,
+    apply_multipath,
+    apply_timing_offset,
+    generate_rayleigh_taps,
+)
 from ofdm.constants import FS, N_STF_PERIOD
 from ofdm.preamble import generate_preamble, generate_stf
 
@@ -102,3 +109,96 @@ def test_awgn_target_snr_and_reproducibility():
     noise_padded = noisy_padded - padded
     measured_padded_snr = 10.0 * np.log10(p_sig / float(np.mean(np.abs(noise_padded) ** 2)))
     assert abs(measured_padded_snr - 15.0) < 0.25
+
+
+def test_apply_gain_scaling_and_validation():
+    sig = np.array([1 + 1j, -2 + 3j], dtype=np.complex128)
+    np.testing.assert_allclose(apply_gain(sig, 2.5), 2.5 * sig, atol=1e-12)
+    np.testing.assert_allclose(apply_gain(sig, 0.0), 0.0, atol=1e-12)
+
+    with pytest.raises(ValueError):
+        apply_gain(sig, -1.0)
+    with pytest.raises(ValueError):
+        apply_gain(sig, 1 + 1j)
+    with pytest.raises(ValueError):
+        apply_gain(sig, np.inf)
+
+
+def test_cfo_phase_offset_and_validation():
+    sig = np.ones(64, dtype=np.complex128)
+    rx = apply_cfo(sig, cfo_hz=312_500.0, fs=FS, phase_rad=0.4)
+    np.testing.assert_allclose(np.angle(rx[0]), 0.4, atol=1e-12)
+
+    with pytest.raises(ValueError):
+        apply_cfo(sig, cfo_hz=1000.0, fs=0.0)
+    with pytest.raises(ValueError):
+        apply_cfo(sig, cfo_hz=np.nan)
+
+
+def test_channel_edge_cases_and_validation():
+    sig = np.array([1 + 0j, 2 - 1j], dtype=np.complex128)
+
+    with pytest.raises(ValueError):
+        apply_timing_offset(sig, leading_zeros=True)
+    with pytest.raises(ValueError):
+        apply_timing_offset(sig, leading_zeros=1.5)
+    with pytest.raises(ValueError):
+        apply_multipath(sig, np.ones((2, 2)))
+
+    empty = apply_multipath(np.array([]), np.array([1.0, 0.5]))
+    assert empty.size == 0 and empty.dtype == np.complex128
+
+    # Integer seed reproducibility, noise-only mode, and zero-energy safety
+    a = apply_awgn(sig, snr_db=10.0, rng=42)
+    b = apply_awgn(sig, snr_db=10.0, rng=42)
+    np.testing.assert_array_equal(a, b)
+
+    noise_only = apply_awgn(np.zeros(200_000, dtype=np.complex128), 0.0, rng=9, signal_power=2.0)
+    assert np.mean(np.abs(noise_only) ** 2) == pytest.approx(2.0, rel=0.05)
+
+    zeros = np.zeros(32, dtype=np.complex128)
+    np.testing.assert_array_equal(apply_awgn(zeros, 5.0, rng=1), zeros)
+
+    with pytest.raises(ValueError):
+        apply_awgn(sig, 5.0, signal_power=-0.5)
+
+
+def test_generate_rayleigh_taps_statistics_and_options():
+    # Reproducibility with integer seed
+    h1 = generate_rayleigh_taps(6, rms_delay_ns=50.0, fs=FS, rng=123)
+    h2 = generate_rayleigh_taps(6, rms_delay_ns=50.0, fs=FS, rng=123)
+    assert h1.shape == (6,) and h1.dtype == np.complex128
+    np.testing.assert_array_equal(h1, h2)
+
+    # rms_delay_ns == 0 concentrates all energy on tap 0
+    flat = generate_rayleigh_taps(5, rms_delay_ns=0.0, fs=FS, rng=5)
+    assert np.abs(flat[0]) > 0.0
+    np.testing.assert_allclose(flat[1:], 0.0, atol=1e-12)
+
+    # normalize_energy=True forces exact unit energy per realization
+    h_norm = generate_rayleigh_taps(8, rms_delay_ns=100.0, fs=FS, rng=9, normalize_energy=True)
+    assert np.sum(np.abs(h_norm) ** 2) == pytest.approx(1.0, abs=1e-12)
+
+    # Empirical PDP matches exp(-l*Ts/tau_rms) under true Rayleigh fading stats
+    rng = np.random.default_rng(2026)
+    num_taps = 5
+    rms_delay_ns = 50.0
+    draws = np.array(
+        [
+            generate_rayleigh_taps(num_taps, rms_delay_ns=rms_delay_ns, fs=FS, rng=rng)
+            for _ in range(5000)
+        ]
+    )
+    empirical_pdp = np.mean(np.abs(draws) ** 2, axis=0)
+    expected_pdp = np.exp(-np.arange(num_taps) * (1e9 / FS) / rms_delay_ns)
+    expected_pdp /= np.sum(expected_pdp)
+
+    assert np.sum(empirical_pdp) == pytest.approx(1.0, abs=0.04)
+    np.testing.assert_allclose(empirical_pdp, expected_pdp, atol=0.03)
+
+    with pytest.raises(ValueError):
+        generate_rayleigh_taps(0, rms_delay_ns=50.0)
+    with pytest.raises(ValueError):
+        generate_rayleigh_taps(4, rms_delay_ns=-10.0)
+    with pytest.raises(ValueError):
+        generate_rayleigh_taps(4, rms_delay_ns=50.0, fs=0.0)
