@@ -100,7 +100,8 @@ flowchart LR
 ├── docs/
 │   ├── figures/              # Rendered verification figures (fig1 preamble, fig2 channel, fig3 tx/constellations)
 │   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
-│   └── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
+│   ├── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
+│   └── channel_enhancements_diff.md  # Conceptual diff & summary of channel module enhancements
 ├── PROGRESS.md               # Granular session state, checklist, and next implementation steps
 ├── CIE_478_Project_Fall_2026.pdf
 ├── 802.11a.pdf

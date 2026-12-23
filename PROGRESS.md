@@ -67,7 +67,9 @@
 | `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
 | `docs/figures/` | Active | Rendered verification figures (`fig1_preamble_waveforms.png`, `fig2_channel_impairments.png`, `fig3_tx_constellations_and_packet.png`) |
 | `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through full Milestone 1 Section 1.6 `tx.py`) |
-| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–3 with explanations + Section 2.6 `tx.py`) |
+| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–3 with explanations + Section 2.6 `tx.py` + Section 7 channel EDM) |
+| `docs/channel_enhancements_diff.md` | Done | Conceptual comparison & additive summary of `feat/channel-enhancements` vs. `main` (`79e2320`) |
+| `mohammed's notes.md` | Active | Personal engineering notes (`apply_gain` + `signal_power` ordering reminder) |
 
 ---
 

@@ -152,7 +152,7 @@ Before we build any receiver blocks, we need a controllable "virtual air" (`chan
 - **Verification:** All 4 channel unit tests in `tests/test_channel.py` (`apply_timing_offset`, `apply_cfo`, `apply_multipath`, `apply_awgn`) — **PASSED (`4/4`)**.
 
 #### Additional Channel Utilities & SNR Conversions *(Additive Enhancements)*
-- **`apply_gain(signal, gain)`:** Non-negative real amplitude scaling (path loss), useful for the optional **AGC bonus** and **Phase III** fixed-point overflow/underflow tests.
+- **`apply_gain(signal, gain)`:** Non-negative real amplitude scaling (path loss), useful for the optional **AGC bonus** and **Phase III** fixed-point overflow/underflow tests. *(Important: when chaining `apply_gain` before `apply_timing_offset` and `apply_awgn`, compute `signal_power` **after** `apply_gain` and **before** zero padding so `snr_db` stays accurate!)*
 - **Optional `phase_rad=0.0` in `apply_cfo()`:** Models arbitrary initial carrier phase offset $\phi_0$ ($e^{j(2\pi \Delta f n / f_s + \phi_0)}$).
 - **`generate_rayleigh_taps(num_taps, rms_delay_ns, fs=FS, rng=None, normalize_energy=False)` *(Phase 2 Helper)*:** Generates random complex Gaussian FIR taps with an exponential Power Delay Profile $E[|h[l]|^2] \propto e^{-l T_s / \tau_{\text{rms}}}$. Keeping `normalize_energy=False` preserves true Rayleigh fading statistics ($E[\sum |h|^2] = 1$); setting `True` normalizes each realization to exact unit energy (`sum |h|^2 = 1`).
 - **Stricter input/edge-case validation:** 1D rank checks, rejecting `bool`/`float` padding counts, finite-value checks, empty-signal safety in `apply_multipath()`/`apply_awgn()`, integer seed support in `apply_awgn()`, and safe zero-energy passthrough when `signal_power=None`.
