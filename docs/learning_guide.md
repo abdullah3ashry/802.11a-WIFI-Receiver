@@ -151,6 +151,17 @@ Before we build any receiver blocks, we need a controllable "virtual air" (`chan
    - Always accept an optional `np.random.Generator` (`rng`) so tests and BER simulations are 100% reproducible, and use `signal_power` when the signal contains leading/trailing zero padding!
 - **Verification:** All 4 channel unit tests in `tests/test_channel.py` (`apply_timing_offset`, `apply_cfo`, `apply_multipath`, `apply_awgn`) — **PASSED (`4/4`)**.
 
+#### Additional Channel Utilities & SNR Conversions *(Additive Enhancements)*
+- **`apply_gain(signal, gain)`:** Non-negative real amplitude scaling (path loss), useful for the optional **AGC bonus** and **Phase III** fixed-point overflow/underflow tests.
+- **Optional `phase_rad=0.0` in `apply_cfo()`:** Models arbitrary initial carrier phase offset $\phi_0$ ($e^{j(2\pi \Delta f n / f_s + \phi_0)}$).
+- **`generate_rayleigh_taps(num_taps, rms_delay_ns, fs=FS, rng=None, normalize_energy=False)` *(Phase 2 Helper)*:** Generates random complex Gaussian FIR taps with an exponential Power Delay Profile $E[|h[l]|^2] \propto e^{-l T_s / \tau_{\text{rms}}}$. Keeping `normalize_energy=False` preserves true Rayleigh fading statistics ($E[\sum |h|^2] = 1$); setting `True` normalizes each realization to exact unit energy (`sum |h|^2 = 1`).
+- **Stricter input/edge-case validation:** 1D rank checks, rejecting `bool`/`float` padding counts, finite-value checks, empty-signal safety in `apply_multipath()`/`apply_awgn()`, integer seed support in `apply_awgn()`, and safe zero-energy passthrough when `signal_power=None`.
+- **SNR Conversion Cheat Sheet (time-domain vs. subcarrier vs. $E_b/N_0$):**
+  - Time-domain baseband SNR (`apply_awgn`): $\text{SNR}_{\text{TD}} = P_{\text{sig}} / P_{\text{noise}}$ over the $20\text{ MHz}$ sampled stream.
+  - Active-subcarrier SNR (after CP removal & 64-pt FFT, discarding 12 null bins): $\text{SNR}_{\text{subcarrier}} = \frac{64}{52}\,\text{SNR}_{\text{TD}}$ ($+0.90\text{ dB}$).
+  - Information-bit $E_b/N_0$ (accounting for 16-sample CP, 4 pilots, $k_{\text{mod}}$ bits/subcarrier, and code rate $R$): $\frac{E_b}{N_0} = \frac{80}{48 \cdot k_{\text{mod}} \cdot R}\,\text{SNR}_{\text{TD}}$.
+- **Verification:** Extended `tests/test_channel.py` — **PASSED (`8/8`, `20/20` full suite)**.
+
 ### 1.5 `src/ofdm/coding.py` — `SIGNAL` Header, Scrambler, Convolutional Coding & Interleaving
 
 Think of an IEEE 802.11a packet on the air as four back-to-back sections:

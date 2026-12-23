@@ -57,11 +57,11 @@
 | `src/ofdm/__init__.py` | Done | Package marker |
 | `src/ofdm/constants.py` | Done | 802.11a timing/FFT constants, STF/LTF sequences, `subcarriers_to_ifft_bins()` |
 | `src/ofdm/preamble.py` | Done | `generate_stf()`, `generate_ltf()`, and `generate_preamble()` complete & verified |
-| `src/ofdm/channel.py` | Done | `apply_timing_offset()`, `apply_cfo()`, `apply_multipath()`, `apply_awgn()` complete & verified |
+| `src/ofdm/channel.py` | Done | `apply_timing_offset()`, `apply_gain()`, `apply_cfo(phase_rad=0.0)`, `apply_multipath()`, `apply_awgn()`, + Phase 2 helper `generate_rayleigh_taps()` complete & verified |
 | `src/ofdm/coding.py` | Done | `build_signal_bits()`, `scramble()`, `prepare_data_bits()`, `convolutional_encode()`, `interleave()` complete & verified |
 | `src/ofdm/tx.py` | Done | `map_bits_to_symbols()`, `modulate_ofdm_symbol()`, `generate_packet()` complete & verified |
 | `tests/test_preamble.py` | Done | Unit tests for STF and LTF (`3/3 passed` against Annex G Tables G.3 & G.6) |
-| `tests/test_channel.py` | Done | Unit tests for timing offset, CFO, multipath FIR, and AWGN (`4/4 passed`) |
+| `tests/test_channel.py` | Done | Unit tests for timing offset, gain, CFO (+ phase), multipath FIR, AWGN, edge cases & Phase 2 Rayleigh PDP (`8/8 passed`) |
 | `tests/test_coding.py` | Done | Unit tests vs. Annex G Tables G.7–G.9 & G.15–G.21 (`5/5 passed`) |
 | `tests/test_tx.py` | Done | Unit tests vs. Tables 81–85 & Annex G Tables G.10–G.12, G.22–G.24 across all 8 rates (`4/4 passed`) |
 | `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
@@ -73,7 +73,7 @@
 
 ## 3. Milestone Roadmap & Current Status
 
-- [x] **Milestone 1 — Setup & Verified 802.11a Packet Generator** *(COMPLETE — `16/16` passed)*
+- [x] **Milestone 1 — Setup & Verified 802.11a Packet Generator** *(COMPLETE — `20/20` passed)*
   - [x] Python `.venv` setup & project layout
   - [x] `constants.py` + `subcarriers_to_ifft_bins()`
   - [x] `generate_stf()` implemented & verified against Annex G Table G.3 (`2 passed`)
@@ -81,6 +81,7 @@
   - [x] **Channel & impairment simulator (`src/ofdm/channel.py`)** — *DONE*
     - [x] `apply_timing_offset()` & `apply_cfo()` implemented & verified (`2/2 passed`)
     - [x] `apply_multipath()` & `apply_awgn()` implemented & verified (`4/4 passed`)
+    - [x] Enhancements: `apply_gain()`, optional `phase_rad`, stricter validation/zero-energy safety, and Phase 2 helper `generate_rayleigh_taps()` (`8/8 passed` in `tests/test_channel.py`)
   - [x] **`SIGNAL` & `DATA` symbol encoder** — *DONE*
     - [x] `RATE_PARAMS`, `PILOT_BASE`, `PILOT_POLARITY_SEQ` in `src/ofdm/constants.py`
     - [x] `build_signal_bits()`, `scramble()`, `prepare_data_bits()` in `src/ofdm/coding.py` verified vs. Annex G Tables G.7, G.15–G.17 (`3/3 passed`)

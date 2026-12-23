@@ -62,7 +62,14 @@ To evaluate individual receiver blocks in Phase I and combined impairments in Ph
   1. Verified `apply_timing_offset()` exact padding dimensions, idle regions, payload alignment, and negative-input validation (`PASSED`).
   2. Verified `apply_cfo()` zero-offset identity, magnitude invariance, exact sign/magnitude phase slope via STF delayed autocorrelation ($\Delta f \in \{+100\text{ kHz}, -250\text{ kHz}\}$), and round-trip cancellation (`PASSED`).
   3. Verified `apply_multipath()` on identity taps (`[1.0]`), a 2-tap complex FIR impulse (`[1.0, 0.5j]`, `mode="full"`), a 2-sample delay (`[0.0, 0.0, 0.5]`), and empty-tap `ValueError` validation (`PASSED`).
-  4. Verified `apply_awgn()` at $10\text{ dB}$ and $20\text{ dB}$ SNR (within $0.25\text{ dB}$), I/Q variance symmetry ($\sigma_I^2 \approx \sigma_Q^2 \approx P_{\text{noise}}/2$), seeded reproducibility, and zero-padded `signal_power` override at $15\text{ dB}$ (`PASSED`, `4/4` total in `tests/test_channel.py`).
+  4. Verified `apply_awgn()` at $10\text{ dB}$ and $20\text{ dB}$ SNR (within $0.25\text{ dB}$), I/Q variance symmetry ($\sigma_I^2 \approx \sigma_Q^2 \approx P_{\text{noise}}/2$), seeded reproducibility, and zero-padded `signal_power` override at $15\text{ dB}$ (`PASSED`).
+- **Additive Channel Enhancements:**
+  - **`apply_gain(signal, gain)`:** Non-negative real amplitude scaling for path loss, AGC bonus evaluation, and Phase III dynamic-range tests.
+  - **Initial Carrier Phase (`phase_rad=0.0` in `apply_cfo`):** Extends the CFO model to $r[n] = s[n] e^{j(2\pi \Delta f n / f_s + \phi_0)}$.
+  - **Phase 2 Statistical Helper (`generate_rayleigh_taps`):** Generates Rayleigh exponential-PDP FIR taps ($E[|h[l]|^2] \propto e^{-l T_s / \tau_{\text{rms}}}$), defaulting to `normalize_energy=False` ($E[\sum |h|^2] = 1$) to preserve true Rayleigh fading statistics.
+  - **Hardened Validation & Noise-Only Support:** Enforces 1D complex inputs, integer (non-boolean) padding lengths, finite parameters, empty-signal safety, `signal_power >= 0`, zero-energy passthrough, and integer seeds in `apply_awgn()`.
+  - **SNR Definition & IEEE 802.11a Sensitivity Note:** IEEE Std 802.11a-1999 Clause 17.3.10.1 (Table 91) specifies minimum RF input sensitivity in dBm ($-82\text{ dBm}$ at $6\text{ Mbit/s}$ to $-65\text{ dBm}$ at $54\text{ Mbit/s}$, assuming $10\text{ dB}$ NF and $5\text{ dB}$ implementation margin) rather than a baseband simulation SNR formula. Simulations use full-bandwidth $\text{SNR}_{\text{TD}} = P_{\text{sig}} / P_{\text{noise}}$, converting via $\text{SNR}_{\text{subcarrier}} = \frac{64}{52}\,\text{SNR}_{\text{TD}}$ ($+0.90\text{ dB}$) and $\frac{E_b}{N_0} = \frac{80}{48 \cdot k_{\text{mod}} \cdot R}\,\text{SNR}_{\text{TD}}$ for analytical comparison.
+  - Verified in `tests/test_channel.py` (`8/8 PASSED`; **`20/20`** full Milestone 1 suite passing).
 
 ![Figure 2: Baseband Channel Impairments — Timing Offset + AWGN, CFO Phase Progression, and Multipath Selectivity](figures/fig2_channel_impairments.png)
 
@@ -135,4 +142,11 @@ To complete the Milestone 1 reference baseband transmitter, constellation mappin
 
 ## 7. Engineering Decision Matrix
 
-*(To be populated continuously as we evaluate and justify alternatives for STF window $L$/threshold, CFO/NCO design, LTF timing metric, CP windowing, ZF vs. MMSE equalization, and fixed-point bit allocations.)*
+*(Populated continuously as design decisions are evaluated across Phases I–III. Receiver synchronization, equalization, and fixed-point entries will be added in Milestones 2–7.)*
+
+| Design Decision | Alternatives Considered | Key Criteria (Relative Importance) | Selected Option | Justification |
+|---|---|---|---|---|
+| **Multipath Channel Model** | (1) Deterministic fixed FIR taps only; (2) Random Rayleigh exp-PDP taps only; (3) Fractional-delay sinc FIR; (4) Generic FIR + Phase 2 Rayleigh helper | Unit-test exactness (High), statistical realism for BER (High), complexity (Medium) | Generic `apply_multipath(signal, channel_taps)` (`mode="full"`) + `generate_rayleigh_taps()` (`normalize_energy=False` default) | Enables exact known $H[k]$ in Phase I tests and true Rayleigh indoor delay-spread statistics in Phase II without duplicating FIR code; `mode="full"` preserves echo tails. |
+| **Timing Offset Model** | (1) Circular shift (`np.roll`); (2) Integer-sample zero padding; (3) Fractional-delay resampling | Physical realism (High), exact sample ground truth (High), complexity (Low) | Integer-sample zero padding with AWGN applied *after* padding | Avoids wrap-around artifacts of `np.roll`, gives exact `true_start = leading_zeros` for Task 1/3 testing, and ensures idle regions carry thermal noise. |
+| **AWGN SNR Reference & RNG** | (1) Whole-buffer average power + global RNG; (2) Active-packet `signal_power` (`SNR_TD`) + local `default_rng` | SNR accuracy under padding (High), test reproducibility (High), clarity (Medium) | Active-packet `SNR_TD` via optional `signal_power` + `np.random.default_rng(rng)` | Prevents zero padding from diluting `P_sig` and distorting SNR; enables noise-only Task 1 tests and deterministic runs; converts cleanly to active-subcarrier SNR (+0.90 dB) and $E_b/N_0$. |
+| **Channel Cascade Order** | (1) AWGN before timing offset; (2) `Multipath → Gain → Timing → CFO → AWGN` | Physical fidelity (High), false-alarm test validity (High) | `Multipath → Gain → Timing → CFO → AWGN` | Matches real RF reception where LO mismatch (CFO) and thermal noise (AWGN) occur inside the receiver across both idle and active samples. |
