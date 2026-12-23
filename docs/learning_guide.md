@@ -327,3 +327,62 @@ Chains the full Milestone 1 transmitter in two parallel bit-to-symbol paths and 
 #### 4. IEEE Std 802.11a-1999 Annex G Erratum Note
 During verification against `802.11a.pdf`, we caught a famous erratum in the 1999 standard: **Tables G.15–G.22** use `scrambler_seed = 0b1011101` (`93`), whereas **Table G.24** ("The entire packet") was published using `scrambler_seed = 0b1111111` (`127`). Moreover, Annex G applies an informative $w_T(k)=0.5$ edge taper at sample indices `0` and `80` (`1`-sample overlap), whereas our normative rectangular pulse window (`Clause 17.3.2.4`) uses $1.0$ everywhere—so interior samples (`1..79` of every symbol) match Table G.12 and Table G.24 to all 3 published decimal digits!
 - **Verification (`tests/test_tx.py`):** All **4/4** tests (`BPSK/QPSK/16-QAM/64-QAM` exhaustive constellations & unit power, Annex G Tables G.10–G.12 & G.22–G.24, plus all 8 rates `6..54 Mbps`) — **PASSED (`16/16` Milestone 1 complete)**.
+
+---
+
+## 2. Milestone 2 — Synchronization Front-End (`src/ofdm/sync.py`)
+
+### 2.1 STF-Based Packet Detection (`stf_autocorrelation` & `detect_packet`)
+
+#### Why Can't We Just Measure Received Energy?
+In a noisy wireless channel, simply checking $|r[n]|^2 > \text{threshold}$ fails for two reasons:
+1. Signal power varies hugely with distance/path loss (before AGC settles).
+2. A burst of loud interference has high energy even though it isn't an 802.11a packet.
+
+Instead, we exploit the **hidden signature** of the STF: its 10 identical $N = 16$-sample repetitions. Comparing the received stream to a 16-sample-delayed copy of itself cancels amplitude scaling and stays immune to CFO!
+
+#### Step 1 (`stf_autocorrelation`): Delayed Autocorrelation & Safe Normalization
+- **Pairwise conjugate product (`prod = r[lag:] * np.conj(r[:-lag])`):** Multiplies $r[d + n + 16] \cdot r^*[d + n]$. Under a carrier frequency offset $\Delta f$, $r[k] = s[k] e^{j 2\pi \Delta f k / f_s}$, so:
+  $$r[d + n + 16]\,r^*[d + n] = |s[d + n]|^2 \, e^{+j 2\pi \Delta f \cdot 16 / f_s}$$
+  Every term inside the window rotates by the **exact same constant phase**, so $|P(d)|$ does not shrink under CFO—and $\arg(P(d))$ directly gives us the coarse CFO in Task 2!
+- **Why `np.convolve(..., np.ones(L), mode="valid")` instead of `cumsum`?** Subtracting two running `cumsum` values after a large packet followed by zeros can leave tiny floating-point dust (`~1e-16`), whereas `np.convolve` sums only the $L$ samples inside the window directly.
+- **Zero/low-energy guard (`valid = (e1 > energy_eps) & (e2 > energy_eps)`):** Without this check, leading zeros give $0 / 0 = \text{NaN}$, or tiny float residuals blow up $M(d)$. Checking **both** $E_1(d)$ and $E_2(d)$ keeps idle silence strictly at $M(d) = 0.0$, and `np.clip(metric, 0.0, 1.0)` prevents `1.0000000000000002` rounding artifacts.
+
+#### Step 2 (`detect_packet`): Plateau Geometry, Null Distribution & Parameter Choice
+- **Plateau width ($145 - L$):** Because the STF is 160 samples long and each window comparison spans $L + N$ samples, both windows sit entirely inside the STF for $160 - N - L + 1 = 145 - L$ samples ($113$ samples for $L = 32$).
+- **Pure-noise distribution ($\text{Beta}(1, L - 1)$):** Under pure complex AWGN, $M(d)$ has mean $1/L$ ($0.03125$ for $L=32$) and exact single-sample tail $P(M(d) \ge \gamma \mid H_0) = (1 - \gamma)^{L-1}$.
+- **Noisy signal height:** On the STF plateau, $\mathbb{E}[M(d) \mid H_1] \approx \left(\frac{\text{SNR}}{\text{SNR} + 1}\right)^2$ ($\approx 0.83$ at $10\text{ dB}$, $\approx 0.58$ at $5\text{ dB}$, $\approx 0.25$ at $0\text{ dB}$).
+- **Why we chose `(L = 32, gamma = 0.40, min_plateau = 16)`:**
+  - **$L = 32$:** Cuts single-sample $P_{FA}$ by $>3500\times$ vs. $L = 16$ while keeping a 113-sample plateau and strong $2\text{ dB}$ sensitivity ($84.5\%$ vs. $64.5\%$ for $L=64$).
+  - **$\gamma = 0.40$:** Much better low-SNR detection than $\gamma = 0.50$ ($84.5\%$ vs. $21.5\%$ at $2\text{ dB}$ SNR) while still giving $0$ observed false alarms across $2,000$ noise-only frames.
+  - **`min_plateau = 16`:** Confirms a real plateau (rejecting short interference spikes), crushes false alarms even under stress thresholds, and completes ~47 samples into the STF—leaving **~113 STF samples** before LTF begins for coarse CFO estimation.
+- **Verification (`tests/test_sync.py`):** All **5/5** tests (zero/low-energy guard, CFO invariance, short-burst rejection, AWGN SNR progression, 200-frame noise-only $P_{FA} = 0$, and $L/\gamma/K$ parameter sweeps) — **PASSED (`21/21` full suite)**.
+
+---
+
+### 2.2 Coarse CFO Estimation & NCO Compensation (`estimate_coarse_cfo` & `compensate_cfo`)
+
+#### Why Reusing `P(d)` from Task 1 Works for Free
+In `stf_autocorrelation()`, we already computed:
+$$P(d) = \sum_{n=0}^{L-1} r[d + n + 16]\,r^*[d + n]$$
+On the clean STF plateau, $s[d + n + 16] = s[d + n]$, so every term in the sum shares the **exact same phase rotation**:
+$$P(d) = e^{+j 2\pi \Delta f \cdot 16 / f_s} \sum_{n=0}^{L-1} |s[d + n]|^2$$
+Because $\sum |s|^2$ is strictly real and positive, the signal waveform disappears from the angle—**only the CFO remains**:
+$$\widehat{\Delta f}_{\text{coarse}} = \frac{f_s}{2\pi \cdot 16} \arg(P_{\text{acc}})$$
+Reusing `p` from Task 1 means **zero extra conjugate multipliers**—just reading `p`, summing a short slice, and calling `np.angle()`.
+
+#### Why `offset = 32` and `avg_len = 32` (and What Happens at `avg_len >= 64`)
+1. **`offset = 32` skips the rising edge:** `detect_packet()` triggers on the rising edge into the STF (typically ~15 samples *before* $d_0$ at $10\text{ dB}$ SNR). Jumping ahead by `32` samples moves the evaluation slice squarely onto the clean STF plateau.
+2. **`avg_len = 32` averages out noise without extra multipliers:** Summing `p[start_idx + 32 : start_idx + 64]` coherently averages 32 overlapping 32-sample windows using only additions. At $10\text{ dB}$ SNR, this drops estimation RMSE from **$8.03\text{ kHz}$** (`avg_len=1`) down to **$5.40\text{ kHz}$** (`avg_len=32`).
+3. **Why not `avg_len = 64` or `96`?** At low SNR ($0\text{–}2\text{ dB}$), `detect_packet()` occasionally triggers *late* inside the STF. If `avg_len` is too large, `start_idx + offset + avg_len` runs past sample $d_0 + 160$ into **LTF $\text{GI}_2$** (which does *not* repeat every 16 samples!), making `2 dB` RMSE jump from $25.30\text{ kHz}$ (`avg_len=32`) up to $59.10\text{ kHz}$ (`avg_len=96`). `avg_len = 32` keeps a **49-sample late-trigger safety margin** while comfortably beating Task 4's $\pm 156.25\text{ kHz}$ fine-CFO handoff limit.
+
+#### What Happens Outside $\pm 625\text{ kHz}$ (Phase Wrap-Around)
+Because `np.angle()` only reports angles in $(-\pi, \pi]$:
+$$|\Delta f| \le \frac{f_s}{2 \cdot 16} = \frac{20\text{ MHz}}{32} = 625\text{ kHz}$$
+If the true CFO is **$+700\text{ kHz}$**, the 16-sample phase advance is $+2\pi (700/1250) = +1.12\pi$, which wraps around $-\pi$ to **$-0.88\pi \rightarrow -550\text{ kHz}$**!
+- After compensating with $-550\text{ kHz}$, the residual CFO is $700 - (-550) = +1,250\text{ kHz}$.
+- Because $1,250\text{ kHz} = 4 \times 312.5\text{ kHz}$ (exact 4-subcarrier shift!), a 16-sample STF repetition sees a full $2\pi$ rotation and thinks the residual is $0\text{ Hz}$—but the actual complex waveform spins at $+1,250\text{ kHz}$ ($+40\pi$ radians across the 320-sample preamble), which destroys LTF correlation and OFDM orthogonality! That is why staying within $\pm 625\text{ kHz}$ ($\approx \pm 108\text{ ppm}$ at $5.8\text{ GHz}$, far wider than IEEE 802.11a's $\pm 20\text{ ppm}$ crystal spec) is essential.
+
+#### How `compensate_cfo()` Unwinds the Spin
+Every received sample $r[n]$ was spun forward by $e^{+j 2\pi \Delta f n / f_s}$, so `compensate_cfo()` multiplies by the exact conjugate phasor $e^{-j(2\pi \widehat{\Delta f} n / f_s + \phi_0)}$ across the entire stream—flattening the phase drift back to $0$ before LTF timing (Task 3) and LTF fine CFO (Task 4) run.
+- **Verification (`tests/test_sync.py`):** All **9/9** sync tests (`test_coarse_cfo_noiseless_sign_magnitude_and_near_boundary`, `test_coarse_cfo_wrap_around_outside_unambiguous_range`, `test_compensate_cfo_reduces_residual_and_validates_inputs`, and `test_coarse_cfo_awgn_accuracy_and_averaging_gain`) — **PASSED (`25/25` full suite)**.
