@@ -74,8 +74,6 @@
 | `docs/figures/` | Active | Rendered verification figures (`fig1`–`fig3`, `fig4`–`fig4c`, `fig5`–`fig5a`) |
 | `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 2 Section 2.2 Coarse CFO + Channel enhancements & SNR conversions) |
 | `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–5a + Sections 4.1–4.2 & unified Section 7 Decision Matrix for Channel + M2) |
-| `docs/channel_enhancements_diff.md` | Done | Conceptual comparison & additive summary of `feat/channel-enhancements` vs. `main` (`79e2320`) |
-| `mohammed's notes.md` | Active | Personal engineering notes (`apply_gain` + `signal_power` ordering reminder) |
 
 ---
 

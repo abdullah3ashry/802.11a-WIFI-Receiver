@@ -160,7 +160,7 @@ Before we build any receiver blocks, we need a controllable "virtual air" (`chan
   - Time-domain baseband SNR (`apply_awgn`): $\text{SNR}_{\text{TD}} = P_{\text{sig}} / P_{\text{noise}}$ over the $20\text{ MHz}$ sampled stream.
   - Active-subcarrier SNR (after CP removal & 64-pt FFT, discarding 12 null bins): $\text{SNR}_{\text{subcarrier}} = \frac{64}{52}\,\text{SNR}_{\text{TD}}$ ($+0.90\text{ dB}$).
   - Information-bit $E_b/N_0$ (accounting for 16-sample CP, 4 pilots, $k_{\text{mod}}$ bits/subcarrier, and code rate $R$): $\frac{E_b}{N_0} = \frac{80}{48 \cdot k_{\text{mod}} \cdot R}\,\text{SNR}_{\text{TD}}$.
-- **Verification:** Extended `tests/test_channel.py` — **PASSED (`8/8`, `20/20` full suite)**.
+- **Verification:** Extended `tests/test_channel.py` — **PASSED (`8/8`, `20/20` Milestone 1 / `29/29` full suite)**.
 
 ### 1.5 `src/ofdm/coding.py` — `SIGNAL` Header, Scrambler, Convolutional Coding & Interleaving
 
