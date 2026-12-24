@@ -400,13 +400,68 @@ Every received sample $r[n]$ was spun forward by $e^{+j 2\pi \Delta f n / f_s}$,
 
 ---
 
-## 3. Milestone 3 — Precision Timing & Residual CFO *(Parallel Teammate Branch)*
+## Chapter 3: Milestone 3 — Precision Timing & Residual CFO
 
-*(Reserved for Task 3 LTF Packet Timing Acquisition, Task 4 Fine CFO Estimation/Compensation, and Task 5 CP-Based Symbol Timing.)*
+Milestone 2 gave us a **coarse** time trigger (`start_idx`, $\pm 15\text{–}50$ samples jitter) and a **coarse** frequency correction ($\sim 5\text{ kHz}$ residual CFO). Milestone 3 turns those into **1-sample timing precision**, **sub-kHz frequency lock**, and **ISI-free FFT window placement**.
+
+### 3.1 `ltf_cross_correlation` & `acquire_ltf_timing` (Task 3)
+- **Why Coarse CFO Must Run First:** Over 64 samples, a $250\text{ kHz}$ offset rotates phase by $2\pi \cdot 250\text{k} \cdot 64 / 20\text{M} = 1.6\pi\text{ rad}$, causing destructive cancellation across the matched-filter sum ($M_{\text{LTF}}[T_1] < 0.2$).
+- **Normalized Matched Filter (`ltf_cross_correlation`):** Slides the clean 64-sample reference `t_ltf_64` (`generate_ltf()[1]`, Clause 17.3.3 Eqs. 8–9) across `r_c`:
+  $$C(d) = \sum_{n=0}^{63} r_c[d + n]\, t_{\text{ltf}}^*[n], \qquad M_{\text{LTF}}(d) = \frac{|C(d)|^2}{E(d)\,E_{\text{ref}}} \in [0, 1]$$
+  Dividing by $E(d)\,E_{\text{ref}}$ keeps the metric bounded in `[0, 1]` and immune to amplitude scaling or high-energy bursts (where unnormalized `dual_raw` fails at `-341` samples).
+- **Why Dual-Peak `[d] + [d+64]` (`dual_normalized`):** Because `LTF = [GI2 | T1 | T2]` has two identical symbols 64 samples apart, looking at a single peak confuses `T2` for `T1` (`+64` error) ~47–51% of the time under AWGN. Summing $M_{\text{LTF}}[d] + M_{\text{LTF}}[d + 64]$ locks onto `T1` 100% of the time and verifies `T2 = T1 + 64`.
+- **Why `first_peak(ratio=0.4, lookback=16)` Beats `argmax` in Rayleigh NLOS:**
+  - `generate_rayleigh_taps()` is **NLOS** (zero-mean Gaussian taps), so Tap 1 beats Tap 0 in ~31% of $50\text{ ns}$ draws, pulling `argmax` late by `+1..+4` samples.
+  - Looking back at most `N_CP = 16` samples before the peak (strictly inside the CP so we never hit the `-64` `GI2` sidelobe of `~0.286`!), picking the first index $\ge 0.4 \times \text{peak}$ boosts exact $T_1$ rate on $50\text{ ns}$ Rayleigh from `67.0%` to `83.8%` (`MAE` `0.43 -> 0.18`) with `0.0%` early triggers.
+- **Verification (`tests/test_sync.py`):** **5/5** new Task 3 tests (`14/14` sync tests; **`34/34`** full suite) — **PASSED**. *(See also [docs/task3_ltf_timing_notes.md](task3_ltf_timing_notes.md) for full equations, references, and experimental tables.)*
 
 ---
 
-## 4. Milestone 4 — Channel Estimation, Equalization & Data Recovery
+### 3.2 `estimate_fine_cfo` (Task 4)
+
+#### Why Two Stages of CFO Correction (Coarse STF + Fine LTF)?
+You might ask: *if `T1` and `T2` are longer and more accurate than the STF, why bother with Task 2's coarse CFO at all?*
+The answer is the **unambiguous phase-wrap limit** ($\pm f_s / (2 \cdot \text{lag})$):
+- **STF (`lag = 16`):** Fast period $\rightarrow$ huge capture range ($\pm 625\text{ kHz}$), moderate accuracy (`~5.10 kHz` RMSE at $10\text{ dB}$). Over a 15-symbol packet, $5.1\text{ kHz}$ rotates every constellation point by **`143 degrees`**!
+- **LTF (`lag = 64`):** $4\times$ longer repetition $\rightarrow$ $4\times$ narrower range (**$\pm 156.25\text{ kHz}$**, wrapping modulo $312.5\text{ kHz}$), but **$2.5\text{–}3.2\times$ tighter frequency lock** (`2.06 kHz` at $10\text{ dB}$, `0.64 kHz` at $20\text{ dB}$)!
+
+```text
+Task 2 (STF, lag=16):  Pulls ±625 kHz error down to ~5 kHz residual
+                            ↓  (safely inside ±156.25 kHz!)
+Task 4 (LTF, lag=64):  Pulls ~5 kHz residual down to ~0.6–2.0 kHz -> ready for pilot tracking!
+```
+
+#### Why Must `estimate_fine_cfo` Start at `T1`, NOT Inside `GI2`?
+Remember the LTF layout: `[ GI2 (32 samples) | T1 (64 samples) | T2 (64 samples) ]`. Notice that `T1` and `T2` are $64$-sample cyclic copies of the exact same waveform—AND `GI2` is the last $32$ samples of `T1`!
+Wait: in a clean noiseless channel, `r[GI2 + 64] = r[T2_first_half]` too! So why not include `GI2`?!
+In a **multipath** channel, the last echoes of the **STF** spill into the beginning of **`GI2`**, destroying the periodic match between `GI2` and the middle of `T1`/`T2` (`1.39 kHz` permanent bias floor even with zero noise!). Skipping `GI2` and starting at `t1_idx` ensures `T1` and `T2` are completely protected from STF echoes (unless delay spread exceeds $32$ samples = $1.6\,\mu\text{s}$), preserving **`4.55e-13 Hz`** noiseless accuracy!
+- **Verification (`tests/test_sync.py`):** **5/5** new Task 4 tests (noiseless & $\pm 200\text{ kHz}$ wrap-around, multipath `T1` vs. `GI2`, AWGN accuracy, full end-to-end Task 1 $\rightarrow$ 2 $\rightarrow$ 3 $\rightarrow$ 4 chain at $+250\text{ kHz}$ / $-480\text{ kHz}$, and validation) — **PASSED**.
+
+---
+
+### 3.3 `cp_correlation` & `estimate_cp_symbol_timing` (Task 5)
+
+#### What Is Cyclic Prefix Correlation Doing?
+Every OFDM symbol (`SIGNAL` and each `DATA` symbol) has length $80 = N_{\text{CP}}(16) + N_{\text{FFT}}(64)$, where the first $16$ samples repeat the last $16$ samples:
+$$P_{\text{CP}}(d) = \sum_{n=0}^{15} r[d + n + 64]\, r^*[d + n], \qquad M_{\text{CP}}(d) = \frac{|P_{\text{CP}}(d)|^2}{E_1(d)\,E_2(d)}$$
+Because a single CP is only **16 unknown data samples**, two things matter enormously:
+1. **Use LTF `T1`/`T2` for initial acquisition, and CP for downstream symbol tracking:** Search inside `[t1_hat + 64, ...]` after `T2`. Why? Because `STF` is $16$-periodic and `16` divides `64`, so `STF` also produces high `M_CP` peaks if you scan blindly over the preamble!
+2. **Average across multiple OFDM symbols (`num_symbols >= 6`):** Summing $M_{\text{CP}}(d + 80m)$ across $M = 6$ symbols cuts $5\text{ dB}$ timing RMSE from **`0.75`** samples down to **`0.07`** samples, and energy normalization (`M_CP`) stops a $25\times$ burst (`-64` error with raw `|P_CP|`) from triggering falsely.
+
+#### Where Should the 64-Point FFT Window Sit Inside an 80-Sample Symbol?
+In a multipath channel whose longest echo delay is $D = L_{\text{ch}} - 1$ samples:
+- Samples `0 .. D-1` of the CP contain **echoes spilling over from the previous symbol (ISI!)**.
+- Samples `D .. N_CP` of the 80-sample symbol contain **zero ISI** from either the previous or next symbol!
+- If you start your 64-sample FFT at offset `off` $\in [D, N_{\text{CP}}]$:
+  - You get **100% pure circular convolution** (`EVM <= 0.0001%` noiseless!).
+  - Any integer offset shift $b = N_{\text{CP}} - \text{off}$ ahead of sample `16` turns into a known **linear phase rotation** $e^{-j 2\pi k b / 64}$ across subcarriers $k$, which LTF channel estimation (Task 6) cancels out automatically!
+  - If you step even $2$ samples too late (`off = 18 > 16`), the FFT window bites into the **next** OFDM symbol (`31.04%` EVM!).
+  - And if $D > 16$ (echoes longer than the $0.8\,\mu\text{s}$ guard interval), **no ISI-free window exists** (`min EVM = 27.50%`).
+- **Verification (`tests/test_sync.py`):** **4/4** new Task 5 tests (`cp_correlation`, known 80-sample boundaries, multi-symbol averaging gain, delay-spread FFT window $[D, N_{\text{CP}}]$ vs. $D > N_{\text{CP}}$ ISI proof, and validation) — **PASSED (`23/23` sync tests, Milestone 3 Complete!)**.
+
+---
+
+## Chapter 4: Milestone 4 — Channel Estimation, Equalization & Data Recovery
 
 ### 4.1 Task 6: Channel Estimation, Equalization & Pilot Phase Tracking (`src/ofdm/equalizer.py`)
 
@@ -460,4 +515,3 @@ Reverses `interleave()` (`src/ofdm/coding.py`) in exact reverse order ($P_2^{-1}
 #### `SIGNAL` Validation & Blind Scrambler Seed Recovery (`parse_signal_bits` & `recover_psdu`)
 - **`parse_signal_bits()`** extracts `rate_mbps`, `length_bytes`, and an `is_valid` flag verifying valid `RATE` code, reserved bit `0`, `1 <= length <= 4095`, even parity (bit 17), and 6 zero `SIGNAL TAIL` bits.
 - **`recover_psdu()`** exploits the 16 all-zero `SERVICE` bits: the first 7 scrambled bits equal the LFSR state after 7 shifts, so rewinding $S(x) = x^7 + x^4 + 1$ backward 7 steps (`reg = [reg[6] ^ reg[2]] + reg[:6]`) recovers the exact 7-bit `scrambler_seed` (`1..127`) automatically without hardcoding, calls `scramble()` to descramble, and repacks the `length_bytes` PSDU octets LSB-first.
-
