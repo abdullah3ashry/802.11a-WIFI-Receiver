@@ -33,18 +33,24 @@ from ofdm.channel import (
 from ofdm.constants import (
     DATA_SUBCARRIERS,
     FS,
+    N_CP,
     N_FFT,
     N_GI2,
     N_LTF_SYM,
     N_STF_PERIOD,
+    N_SYM,
     PILOT_SUBCARRIERS,
+    subcarriers_to_ifft_bins,
 )
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
 from ofdm.sync import (
     acquire_ltf_timing,
     compensate_cfo,
+    cp_correlation,
     detect_packet,
     estimate_coarse_cfo,
+    estimate_cp_symbol_timing,
+    estimate_fine_cfo,
     ltf_cross_correlation,
     stf_autocorrelation,
 )
@@ -1279,6 +1285,322 @@ def make_ltf_timing_figure(out_path: Path) -> dict:
     }
 
 
+def make_fine_cfo_figure(out_path: Path) -> dict:
+    """Render Task 4 fine CFO estimation range, CRLB comparison, GI2 vs T1, and phase drift."""
+    rng = np.random.default_rng(2026)
+    packet = generate_packet(b"CIE478-TASK4-FINECFO-" + b"X" * 30, rate_mbps=6)
+    p_sig = float(np.mean(np.abs(packet) ** 2))
+    d0 = 150
+    t1_true = d0 + 160 + N_GI2
+    clean = apply_timing_offset(packet, leading_zeros=d0, trailing_zeros=100)
+
+    # Panel A: True residual CFO vs Fine LTF estimate [-250, +250] kHz
+    cfo_grid = np.linspace(-250_000.0, 250_000.0, 201)
+    est_grid = np.array(
+        [estimate_fine_cfo(apply_cfo(clean, cfo_hz=f), t1_idx=t1_true) for f in cfo_grid]
+    )
+    in_range_mask = np.abs(cfo_grid) <= 156_250.0
+    max_inrange_err = float(np.max(np.abs(est_grid[in_range_mask] - cfo_grid[in_range_mask])))
+    wrap_200 = float(estimate_fine_cfo(apply_cfo(clean, cfo_hz=200_000.0), t1_idx=t1_true))
+
+    # Panel B: Coarse STF vs Fine LTF RMSE across SNR (200 trials/SNR)
+    snrs_db = np.array([0.0, 5.0, 10.0, 15.0, 20.0, 25.0])
+    coarse_rmse = []
+    fine_rmse = []
+    cfo_resid_true = 4_800.0
+    rx_coarse_ref = apply_cfo(clean, cfo_hz=250_000.0)
+    rx_fine_ref = apply_cfo(clean, cfo_hz=cfo_resid_true)
+
+    for snr_db in snrs_db:
+        ec, ef = [], []
+        for _ in range(200):
+            # Coarse on +250 kHz STF
+            rx_c = apply_awgn(rx_coarse_ref, snr_db=snr_db, rng=rng, signal_power=p_sig)
+            p_stf, _, _, _ = stf_autocorrelation(rx_c)
+            det, s_idx, _ = detect_packet(rx_c)
+            s_use = min(s_idx, d0 + 40) if (det and s_idx is not None) else d0
+            ec.append(estimate_coarse_cfo(p_stf, s_use, avg_len=32) - 250_000.0)
+
+            # Fine on residual +4.8 kHz LTF at T1
+            rx_f = apply_awgn(rx_fine_ref, snr_db=snr_db, rng=rng, signal_power=p_sig)
+            ef.append(estimate_fine_cfo(rx_f, t1_idx=t1_true) - cfo_resid_true)
+        coarse_rmse.append(float(np.sqrt(np.mean(np.square(ec)))) / 1e3)
+        fine_rmse.append(float(np.sqrt(np.mean(np.square(ef)))) / 1e3)
+
+    # Panel C: T1 vs GI2 start under multipath across SNRs (200 trials/SNR)
+    taps = np.array([0.75, 0.45 * np.exp(-0.7j), 0.30 * np.exp(1.1j), 0.15])
+    taps /= np.linalg.norm(taps)
+    mp_sig = apply_timing_offset(apply_multipath(packet, taps), leading_zeros=d0, trailing_zeros=100)
+    mp_cfo = apply_cfo(mp_sig, cfo_hz=3_200.0)
+    err_t1_noiseless = abs(estimate_fine_cfo(mp_cfo, t1_idx=t1_true) - 3_200.0)
+    err_gi2_noiseless = abs(estimate_fine_cfo(mp_cfo, t1_idx=d0 + 160) - 3_200.0)
+    snrs_mp = np.array([5.0, 10.0, 15.0, 20.0, 30.0])
+    rmse_t1_mp, rmse_gi2_mp = [], []
+    for snr_db in snrs_mp:
+        e1, e2 = [], []
+        for _ in range(200):
+            rx_m = apply_awgn(mp_cfo, snr_db=snr_db, rng=rng, signal_power=p_sig)
+            e1.append(estimate_fine_cfo(rx_m, t1_idx=t1_true) - 3_200.0)
+            e2.append(estimate_fine_cfo(rx_m, t1_idx=d0 + 160) - 3_200.0)
+        rmse_t1_mp.append(float(np.sqrt(np.mean(np.square(e1)))) / 1e3)
+        rmse_gi2_mp.append(float(np.sqrt(np.mean(np.square(e2)))) / 1e3)
+
+    # Panel D: 200-trial RMS Cumulative Carrier Phase Drift (+250 kHz CFO @ 10 dB & 20 dB AWGN)
+    sym_idx = np.arange(0, 16)
+    n_center = 320 + sym_idx * N_SYM + N_CP + N_FFT // 2
+    drift_stats = {}
+    for snr_pt in (10.0, 20.0):
+        rc_list, rf_list = [], []
+        for _ in range(200):
+            rx_e2e = apply_awgn(apply_cfo(clean, cfo_hz=250_000.0), snr_db=snr_pt, rng=rng, signal_power=p_sig)
+            p_e2e, _, _, _ = stf_autocorrelation(rx_e2e)
+            det_e, d_hat, _ = detect_packet(rx_e2e)
+            s_e = min(d_hat, d0 + 40) if (det_e and d_hat is not None) else d0
+            f_coarse = estimate_coarse_cfo(p_e2e, s_e)
+            r_c = compensate_cfo(rx_e2e, f_coarse)
+            t1_hat, _, _ = acquire_ltf_timing(r_c, search_start=max(0, s_e + 120), search_end=s_e + 280)
+            f_fine = estimate_fine_cfo(r_c, t1_idx=t1_hat)
+            rc_list.append(abs(250_000.0 - f_coarse))
+            rf_list.append(abs(250_000.0 - (f_coarse + f_fine)))
+        rms_c_hz = float(np.sqrt(np.mean(np.square(rc_list))))
+        rms_f_hz = float(np.sqrt(np.mean(np.square(rf_list))))
+        drift_stats[snr_pt] = {
+            "rms_c_hz": rms_c_hz,
+            "rms_f_hz": rms_f_hz,
+            "deg_c": 360.0 * rms_c_hz * n_center / FS,
+            "deg_f": 360.0 * rms_f_hz * n_center / FS,
+        }
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.2))
+    ax_a, ax_b, ax_c, ax_d = axes.flat
+
+    # Panel A
+    ax_a.plot(cfo_grid / 1e3, cfo_grid / 1e3, color="#9aa0a6", linestyle=":", linewidth=1.2, label="Ideal (Est = True)")
+    ax_a.plot(cfo_grid / 1e3, est_grid / 1e3, color="#1f77b4", linewidth=1.6, label=r"$\widehat{\Delta f}_{\mathrm{fine}}$ (LTF)")
+    ax_a.axvline(-156.25, color="#d62728", linestyle="--", linewidth=1.1, label=r"Unambiguous $\pm 156.25$ kHz")
+    ax_a.axvline(156.25, color="#d62728", linestyle="--", linewidth=1.1)
+    ax_a.scatter([200.0], [wrap_200 / 1e3], color="#d62728", zorder=5, s=45)
+    ax_a.annotate(f"+200 kHz wraps\nto {wrap_200/1e3:.1f} kHz", xy=(200.0, wrap_200 / 1e3), xytext=(125.0, -210.0),
+                  arrowprops=dict(arrowstyle="->", lw=0.9), fontsize=8.5)
+    ax_a.set_title("Fine LTF CFO Characteristic & $\\pm 156.25$ kHz Capture Range")
+    ax_a.set_xlabel("True Residual CFO (kHz)")
+    ax_a.set_ylabel("Estimated CFO (kHz)")
+    ax_a.grid(True, alpha=0.25)
+    ax_a.legend(loc="upper left", fontsize=8)
+
+    # Panel B
+    ax_b.semilogy(snrs_db, coarse_rmse, "o-", color="#ff7f0e", linewidth=1.6, label="Coarse CFO (STF, avg_len=32)")
+    ax_b.semilogy(snrs_db, fine_rmse, "s-", color="#1f77b4", linewidth=1.6, label="Fine CFO (LTF T1/T2, N=64)")
+    for x, yc, yf in zip(snrs_db, coarse_rmse, fine_rmse):
+        if x in (0.0, 10.0, 20.0):
+            ax_b.text(x, yf * 0.72, f"{yf:.2f}", ha="center", fontsize=8, color="#1f77b4")
+    ax_b.set_title("Coarse vs. Fine CFO RMSE Across SNR (200 Trials/Pt)")
+    ax_b.set_xlabel("SNR (dB)")
+    ax_b.set_ylabel("CFO RMSE (kHz, log scale)")
+    ax_b.grid(True, which="both", alpha=0.25)
+    ax_b.legend(loc="upper right", fontsize=8)
+
+    # Panel C
+    ax_c.semilogy(snrs_mp, rmse_gi2_mp, "x--", color="#d62728", linewidth=1.5, label=f"Start at GI2 (noiseless err={err_gi2_noiseless/1e3:.2f} kHz)")
+    ax_c.semilogy(snrs_mp, rmse_t1_mp, "o-", color="#2ca02c", linewidth=1.7, label=f"Start at T1 (noiseless err={err_t1_noiseless:.1e} Hz)")
+    ax_c.set_title("Multipath Isolation: Starting at T1 vs. GI2 (L_ch=4 taps)")
+    ax_c.set_xlabel("SNR (dB)")
+    ax_c.set_ylabel("Fine CFO RMSE (kHz, log scale)")
+    ax_c.grid(True, which="both", alpha=0.25)
+    ax_c.legend(loc="upper right", fontsize=8)
+
+    # Panel D
+    d10 = drift_stats[10.0]
+    d20 = drift_stats[20.0]
+    ax_d.plot(sym_idx, d10["deg_c"], "o--", color="#ff7f0e", linewidth=1.5, label=f"10 dB Coarse Only (RMS {d10['rms_c_hz']/1e3:.2f} kHz -> {d10['deg_c'][-1]:.1f} deg)")
+    ax_d.plot(sym_idx, d10["deg_f"], "s-", color="#1f77b4", linewidth=1.7, label=f"10 dB Coarse+Fine (RMS {d10['rms_f_hz']/1e3:.2f} kHz -> {d10['deg_f'][-1]:.1f} deg)")
+    ax_d.plot(sym_idx, d20["deg_c"], "^--", color="#d62728", linewidth=1.3, alpha=0.8, label=f"20 dB Coarse Only (RMS {d20['rms_c_hz']/1e3:.2f} kHz -> {d20['deg_c'][-1]:.1f} deg)")
+    ax_d.plot(sym_idx, d20["deg_f"], "D-", color="#2ca02c", linewidth=1.7, label=f"20 dB Coarse+Fine (RMS {d20['rms_f_hz']/1e3:.2f} kHz -> {d20['deg_f'][-1]:.1f} deg)")
+    ax_d.set_title("RMS Carrier Phase Drift Across 15 Payload Symbols (200 E2E Trials)")
+    ax_d.set_xlabel("OFDM Symbol Index (0 = SIGNAL)")
+    ax_d.set_ylabel("RMS Phase Drift (degrees)")
+    ax_d.grid(True, alpha=0.25)
+    ax_d.legend(loc="upper left", fontsize=7.5)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "max_inrange_err": max_inrange_err,
+        "wrap_200": wrap_200,
+        "snrs_db": snrs_db.tolist(),
+        "coarse_rmse_khz": coarse_rmse,
+        "fine_rmse_khz": fine_rmse,
+        "err_t1_mp_noiseless": err_t1_noiseless,
+        "err_gi2_mp_noiseless": err_gi2_noiseless,
+        "rmse_t1_mp_khz": rmse_t1_mp,
+        "rmse_gi2_mp_khz": rmse_gi2_mp,
+        "e2e_rms_10db_c": d10["rms_c_hz"],
+        "e2e_rms_10db_f": d10["rms_f_hz"],
+        "e2e_rms_20db_c": d20["rms_c_hz"],
+        "e2e_rms_20db_f": d20["rms_f_hz"],
+    }
+
+
+def make_cp_symbol_timing_figure(out_path: Path) -> dict:
+    """Render Task 5 CP symbol timing waveforms, multi-symbol gain, FFT window ISI, & burst robustness."""
+    rng = np.random.default_rng(2026)
+    pkt = generate_packet(b"CIE478-TASK5-CP-TIMING-" + b"Y" * 35, rate_mbps=6)
+    p_sig = float(np.mean(np.abs(pkt) ** 2))
+    d0 = 150
+    sym_true = d0 + 320
+    clean = apply_timing_offset(pkt, leading_zeros=d0, trailing_zeros=100)
+
+    # Panel A: Single-symbol M_CP(d) vs 6-symbol averaged score @ 10 dB AWGN
+    rx_10 = apply_awgn(clean, snr_db=10.0, rng=rng, signal_power=p_sig)
+    _, m_cp10 = cp_correlation(rx_10)
+    s1_hat, score1 = estimate_cp_symbol_timing(rx_10, num_symbols=1, search_start=d0 + 280, search_end=d0 + 380)
+    s6_hat, score6 = estimate_cp_symbol_timing(rx_10, num_symbols=6, search_start=d0 + 280, search_end=d0 + 380)
+
+    # Panel B: Timing RMSE vs num_symbols in [1, 2, 4, 6, 8, 12] @ 5 dB and 10 dB (200 trials)
+    num_list = [1, 2, 4, 6, 8, 12]
+    rmse_5_norm, rmse_10_norm, rmse_10_mag = [], [], []
+    for n_sym in num_list:
+        e5n, e10n, e10m = [], [], []
+        for _ in range(200):
+            rx5 = apply_awgn(clean, snr_db=5.0, rng=rng, signal_power=p_sig)
+            rx10_t = apply_awgn(clean, snr_db=10.0, rng=rng, signal_power=p_sig)
+            s5, _ = estimate_cp_symbol_timing(rx5, num_symbols=n_sym, search_start=d0 + 280, search_end=d0 + 360)
+            s10n, _ = estimate_cp_symbol_timing(rx10_t, num_symbols=n_sym, search_start=d0 + 280, search_end=d0 + 360, metric_mode="normalized")
+            s10m, _ = estimate_cp_symbol_timing(rx10_t, num_symbols=n_sym, search_start=d0 + 280, search_end=d0 + 360, metric_mode="magnitude")
+            e5n.append(s5 - sym_true)
+            e10n.append(s10n - sym_true)
+            e10m.append(s10m - sym_true)
+        rmse_5_norm.append(float(np.sqrt(np.mean(np.square(e5n)))))
+        rmse_10_norm.append(float(np.sqrt(np.mean(np.square(e10n)))))
+        rmse_10_mag.append(float(np.sqrt(np.mean(np.square(e10m)))))
+
+    # Panel C: Valid FFT Window [D, N_CP] EVM vs fft_offset for D=4<=16 and D=20>16
+    active_k = np.concatenate([DATA_SUBCARRIERS, PILOT_SUBCARRIERS])
+    active_bins = np.mod(active_k, N_FFT)
+    syms_freq, time_syms = [], []
+    for _ in range(3):
+        bits = rng.integers(0, 2, size=len(DATA_SUBCARRIERS) * 2)
+        qpsk = map_bits_to_symbols(bits, "QPSK")
+        pilots = np.array([1.0, 1.0, 1.0, -1.0], dtype=np.complex128)
+        X = subcarriers_to_ifft_bins(active_k, np.concatenate([qpsk, pilots]))
+        xt = np.fft.ifft(X)
+        syms_freq.append(X)
+        time_syms.append(np.concatenate([xt[-N_CP:], xt]))
+    tx_three = np.concatenate(time_syms)
+    X2 = syms_freq[1]
+
+    def _window_evm_pct(rx_s, taps, offset):
+        start = N_SYM + offset
+        Y = np.fft.fft(rx_s[start : start + N_FFT])
+        h_pad = np.zeros(N_FFT, dtype=np.complex128)
+        h_pad[: len(taps)] = taps
+        H = np.fft.fft(h_pad)
+        k_bins = np.arange(N_FFT)
+        b = N_CP - offset
+        ramp = np.exp(-1j * 2.0 * np.pi * k_bins * b / N_FFT)
+        X_hat = Y[active_bins] / (H[active_bins] * ramp[active_bins])
+        evm = float(np.sqrt(np.mean(np.abs(X_hat - X2[active_bins]) ** 2))) * 100.0
+        return max(evm, 1e-4)
+
+    taps_d4 = np.array([0.75, 0.40, 0.25, 0.15, 0.10], dtype=np.complex128)
+    taps_d4 /= np.linalg.norm(taps_d4)
+    rx_d4 = apply_multipath(tx_three, taps_d4)
+
+    taps_d20 = np.zeros(21, dtype=np.complex128)
+    taps_d20[0] = 0.8
+    taps_d20[20] = 0.6
+    rx_d20 = apply_multipath(tx_three, taps_d20)
+
+    offsets = np.arange(-2, 22)
+    evm_d4 = [_window_evm_pct(rx_d4, taps_d4, int(off)) for off in offsets]
+    evm_d20 = [_window_evm_pct(rx_d20, taps_d20, int(off)) for off in offsets]
+
+    # Panel D: Normalized M_CP vs unnormalized |P_CP| under a broadband amplitude spike in LTF-to-SIGNAL transition
+    burst = rx_10.copy()
+    # Downstream search starts after LTF T2 (d0 + 256); inject a 25x broadband interference burst at [d0+260 : d0+315]
+    b_start, b_end = d0 + 260, d0 + 315
+    burst_noise = (rng.standard_normal(b_end - b_start) + 1j * rng.standard_normal(b_end - b_start)) / np.sqrt(2.0)
+    burst[b_start:b_end] = 25.0 * np.sqrt(p_sig) * burst_noise
+    s_d = d0 + 256
+    e_d = d0 + 380
+    idx_norm_b, sc_norm = estimate_cp_symbol_timing(burst, num_symbols=6, search_start=s_d, search_end=e_d, metric_mode="normalized")
+    idx_mag_b, sc_mag = estimate_cp_symbol_timing(burst, num_symbols=6, search_start=s_d, search_end=e_d, metric_mode="magnitude")
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.2))
+    ax_a, ax_b, ax_c, ax_d = axes.flat
+
+    # Panel A
+    w_s, w_e = d0 + 250, d0 + 510
+    ax_a.plot(np.arange(w_s, w_e), m_cp10[w_s:w_e], color="#7f7f7f", alpha=0.65, linewidth=1.1, label=f"Single-Symbol M_CP (est={s1_hat}, err={s1_hat-sym_true:+d})")
+    ax_a.plot(np.arange(w_s, min(w_e, len(score6))), score6[w_s:min(w_e, len(score6))], color="#1f77b4", linewidth=1.7, label=f"6-Symbol Avg M_CP (est={s6_hat}, err={s6_hat-sym_true:+d})")
+    for m_i in range(3):
+        ax_a.axvline(sym_true + m_i * N_SYM, color="#2ca02c", linestyle="--", linewidth=1.1, label="True Symbol Start (80-samp spacing)" if m_i == 0 else None)
+    ax_a.set_title("CP Sliding Metric @ 10 dB AWGN: Single vs. 6-Symbol Average")
+    ax_a.set_xlabel("Sample Index d")
+    ax_a.set_ylabel("CP Correlation Score")
+    ax_a.set_ylim(-0.04, 1.12)
+    ax_a.grid(True, alpha=0.25)
+    ax_a.legend(loc="upper right", fontsize=7.8)
+
+    # Panel B
+    ax_b.plot(num_list, rmse_5_norm, "o-", color="#d62728", linewidth=1.6, label="Normalized M_CP @ 5 dB SNR")
+    ax_b.plot(num_list, rmse_10_norm, "s-", color="#1f77b4", linewidth=1.6, label="Normalized M_CP @ 10 dB SNR")
+    ax_b.plot(num_list, rmse_10_mag, "^--", color="#ff7f0e", linewidth=1.4, label="Unnormalized |P_CP| @ 10 dB SNR")
+    ax_b.set_title("CP Symbol Timing RMSE vs. Number of Averaged Symbols (200 Trials)")
+    ax_b.set_xlabel("Number of Averaged OFDM Symbols")
+    ax_b.set_ylabel("Symbol Timing RMSE (samples)")
+    ax_b.set_xticks(num_list)
+    ax_b.grid(True, alpha=0.25)
+    ax_b.legend(loc="upper right", fontsize=8)
+
+    # Panel C
+    ax_c.semilogy(offsets, evm_d4, "o-", color="#2ca02c", linewidth=1.6, label="D = 4 <= N_CP (16 taps CP): ISI-free [4..16]")
+    ax_c.semilogy(offsets, evm_d20, "s--", color="#d62728", linewidth=1.5, label=f"D = 20 > N_CP: No ISI-free window (min={min(evm_d20):.1f}%)")
+    ax_c.axvspan(4, 16, color="#2ca02c", alpha=0.14, label="ISI-Free Window [D=4, N_CP=16]")
+    ax_c.axvline(N_CP, color="#1f77b4", linestyle=":", linewidth=1.2)
+    ax_c.set_title("Multipath Delay Spread vs. Valid 64-pt FFT Window Placement")
+    ax_c.set_xlabel("FFT Window Offset inside 80-sample Symbol (0 = CP start)")
+    ax_c.set_ylabel("Residual ISI EVM (%, log scale)")
+    ax_c.set_xticks(np.arange(-2, 22, 2))
+    ax_c.grid(True, which="both", alpha=0.25)
+    ax_c.legend(loc="lower left", fontsize=7.6)
+
+    # Panel D
+    x_d = np.arange(s_d, e_d)
+    ax_d.plot(x_d, sc_mag[s_d:e_d] / np.max(sc_mag[s_d:e_d]), color="#ff7f0e", linewidth=1.3, label=f"Unnormalized |P_CP| (est err={idx_mag_b-sym_true:+d})")
+    ax_d.plot(x_d, sc_norm[s_d:e_d], color="#1f77b4", linewidth=1.6, label=f"Normalized M_CP (est err={idx_norm_b-sym_true:+d})")
+    ax_d.axvspan(b_start, b_end, color="#ff7f0e", alpha=0.14, label=f"25x Interference [{b_start}:{b_end}]")
+    ax_d.axvline(sym_true, color="#2ca02c", linestyle="--", linewidth=1.3, label=f"True First Symbol ({sym_true})")
+    ax_d.set_title("Normalized M_CP vs. Raw |P_CP| Under 25x Pre-Symbol Burst (10 dB)")
+    ax_d.set_xlabel("Candidate Index d (Post-T2 Search Window)")
+    ax_d.set_ylabel("Relative Score (0..1)")
+    ax_d.set_ylim(-0.04, 1.12)
+    ax_d.grid(True, alpha=0.25)
+    ax_d.legend(loc="upper right", fontsize=7.6)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "s1_err_10db": int(s1_hat - sym_true),
+        "s6_err_10db": int(s6_hat - sym_true),
+        "num_list": num_list,
+        "rmse_5_norm": rmse_5_norm,
+        "rmse_10_norm": rmse_10_norm,
+        "rmse_10_mag": rmse_10_mag,
+        "min_evm_d4_pct": float(min(evm_d4[offsets.tolist().index(4) : offsets.tolist().index(16) + 1])),
+        "max_evm_d4_valid_pct": float(max(evm_d4[offsets.tolist().index(4) : offsets.tolist().index(16) + 1])),
+        "evm_d4_off0_pct": float(evm_d4[offsets.tolist().index(0)]),
+        "evm_d4_off18_pct": float(evm_d4[offsets.tolist().index(18)]),
+        "min_evm_d20_pct": float(min(evm_d20)),
+        "burst_mag_err": int(idx_mag_b - sym_true),
+        "burst_norm_err": int(idx_norm_b - sym_true),
+    }
+
+
 def main() -> None:
     fig_dir = ROOT / "docs" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
@@ -1300,6 +1622,8 @@ def main() -> None:
     s_cfo = make_coarse_cfo_verification_figure(fig_dir / "fig5_coarse_cfo_verification.png")
     s_cfo_awgn = make_coarse_cfo_awgn_sweep_figure(fig_dir / "fig5a_coarse_cfo_awgn_sweep.png")
     s_ltf = make_ltf_timing_figure(fig_dir / "fig6_ltf_timing_acquisition.png")
+    s_fine = make_fine_cfo_figure(fig_dir / "fig7_fine_cfo_verification.png")
+    s_cp = make_cp_symbol_timing_figure(fig_dir / "fig8_cp_symbol_timing.png")
 
     print("Generated figures in", fig_dir)
     print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
@@ -1332,6 +1656,19 @@ def main() -> None:
         f"NLOS=({s_ltf['nlos_a']:.1f}/{s_ltf['nlos_f']:.1f}), "
         f"Rayleigh50ns=({s_ltf['ray_a']:.1f}% MAE={s_ltf['ray_mae_a']:.2f} vs {s_ltf['ray_f']:.1f}% MAE={s_ltf['ray_mae_f']:.2f})"
     )
+    print("\n--- Task 4: Fine CFO Verification ---")
+    print(f"Max noiseless in-range err = {s_fine['max_inrange_err']:.3e} Hz | +200 kHz wraps to {s_fine['wrap_200']/1e3:+.2f} kHz")
+    for s, c, f in zip(s_fine["snrs_db"], s_fine["coarse_rmse_khz"], s_fine["fine_rmse_khz"]):
+        print(f"SNR={s:4.1f} dB | Coarse={c:5.2f} kHz | Fine={f:5.2f} kHz")
+    print(f"Multipath T1 vs GI2 noiseless err: T1={s_fine['err_t1_mp_noiseless']:.2e} Hz, GI2={s_fine['err_gi2_mp_noiseless']:.1f} Hz")
+    print("Multipath T1/GI2 RMSE @ 10/20 dB (kHz):", round(s_fine["rmse_t1_mp_khz"][1], 2), "/", round(s_fine["rmse_gi2_mp_khz"][1], 2), "&", round(s_fine["rmse_t1_mp_khz"][3], 2), "/", round(s_fine["rmse_gi2_mp_khz"][3], 2))
+    print(f"10 dB E2E RMS residual CFO: coarse={s_fine['e2e_rms_10db_c']:.1f} Hz, coarse+fine={s_fine['e2e_rms_10db_f']:.1f} Hz | 20 dB: coarse={s_fine['e2e_rms_20db_c']:.1f} Hz, coarse+fine={s_fine['e2e_rms_20db_f']:.1f} Hz")
+    print("\n--- Task 5: CP Symbol Timing & Delay Spread ---")
+    print(f"10 dB sample errs: 1-sym={s_cp['s1_err_10db']:+d}, 6-sym={s_cp['s6_err_10db']:+d}")
+    for n, r5, r10n, r10m in zip(s_cp["num_list"], s_cp["rmse_5_norm"], s_cp["rmse_10_norm"], s_cp["rmse_10_mag"]):
+        print(f"num_sym={n:2d} | RMSE_5dB_norm={r5:.2f} | RMSE_10dB_norm={r10n:.2f} | RMSE_10dB_mag={r10m:.2f}")
+    print(f"Delay-spread EVM%: D=4 valid[4..16] max={s_cp['max_evm_d4_valid_pct']:.4f}%, off=0 -> {s_cp['evm_d4_off0_pct']:.2f}%, off=18 -> {s_cp['evm_d4_off18_pct']:.2f}% | D=20 min={s_cp['min_evm_d20_pct']:.2f}%")
+    print(f"25x Burst err: mag={s_cp['burst_mag_err']:+d}, norm={s_cp['burst_norm_err']:+d}")
 
 
 if __name__ == "__main__":

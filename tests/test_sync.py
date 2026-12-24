@@ -8,17 +8,31 @@ AWGN SNR progression, noise-only P_FA, parameter sweeps) and Coarse CFO estimati
 import numpy as np
 import pytest
 from ofdm.channel import apply_awgn, apply_cfo, apply_gain, apply_multipath, apply_timing_offset
-from ofdm.constants import FS, N_GI2, N_LTF_SYM, N_STF_PERIOD
+from ofdm.constants import (
+    DATA_SUBCARRIERS,
+    FS,
+    N_CP,
+    N_FFT,
+    N_GI2,
+    N_LTF_SYM,
+    N_STF_PERIOD,
+    N_SYM,
+    PILOT_SUBCARRIERS,
+    subcarriers_to_ifft_bins,
+)
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
 from ofdm.sync import (
     acquire_ltf_timing,
     compensate_cfo,
+    cp_correlation,
     detect_packet,
     estimate_coarse_cfo,
+    estimate_cp_symbol_timing,
+    estimate_fine_cfo,
     ltf_cross_correlation,
     stf_autocorrelation,
 )
-from ofdm.tx import generate_packet
+from ofdm.tx import generate_packet, map_bits_to_symbols
 
 
 def test_stf_autocorrelation_zero_low_energy_and_cfo_invariance():
@@ -583,3 +597,285 @@ def test_acquire_ltf_timing_argmax_vs_first_peak_multipath():
         acquire_ltf_timing(rx, peak_rule="invalid")
     with pytest.raises(ValueError):
         acquire_ltf_timing(rx, first_peak_ratio=0.0)
+
+
+# ---------------------------------------------------------------------------
+# Task 4: Fine CFO Estimation and Compensation Using LTF
+# ---------------------------------------------------------------------------
+
+
+def test_estimate_fine_cfo_noiseless_and_wraparound():
+    """Fine CFO recovers residual frequencies in [-156.25, +156.25] kHz and wraps outside."""
+    tx = generate_packet(b"FINE-CFO-TEST-01", rate_mbps=6)
+    d0 = 120
+    t1_idx = d0 + 160 + N_GI2
+    rx_base = apply_timing_offset(tx, leading_zeros=d0, trailing_zeros=80)
+
+    for cfo_hz in [0.0, 2_500.0, -4_200.0, 145_000.0, -150_000.0]:
+        rx = apply_cfo(rx_base, cfo_hz=cfo_hz)
+        f_hat = estimate_fine_cfo(rx, t1_idx=t1_idx)
+        assert np.isclose(f_hat, cfo_hz, atol=1e-6)
+
+    # Beyond +fs / (2 * 64) = +156.25 kHz, phase wraps modulo 312.5 kHz
+    rx_wrap = apply_cfo(rx_base, cfo_hz=200_000.0)
+    f_wrap = estimate_fine_cfo(rx_wrap, t1_idx=t1_idx)
+    assert np.isclose(f_wrap, -112_500.0, atol=1e-6)
+
+
+def test_estimate_fine_cfo_t1_vs_gi2_under_multipath():
+    """Starting at T1 skips GI2 echoes and beats starting inside GI2 under multipath."""
+    tx = generate_packet(b"FINE-CFO-MULTIPATH", rate_mbps=6)
+    d0 = 100
+    t1_idx = d0 + 160 + N_GI2
+    taps = np.array([0.75, 0.45 * np.exp(-1j * 0.7), 0.30 * np.exp(1j * 1.1), 0.15])
+    cfo_true = 3_200.0
+
+    rx = apply_timing_offset(tx, leading_zeros=d0, trailing_zeros=80)
+    rx = apply_multipath(rx, taps)
+    rx = apply_cfo(rx, cfo_hz=cfo_true)
+
+    f_at_t1 = estimate_fine_cfo(rx, t1_idx=t1_idx)
+    # Starting inside GI2 (d0 + 160) absorbs trailing STF echoes, breaking LTF periodicity
+    f_at_gi2 = estimate_fine_cfo(rx, t1_idx=d0 + 160)
+
+    assert np.isclose(f_at_t1, cfo_true, atol=1e-6)
+    assert abs(f_at_gi2 - cfo_true) > 10.0
+
+
+def test_estimate_fine_cfo_awgn_accuracy():
+    """Fine CFO estimator improves with SNR and achieves sub-kHz RMSE at >=10 dB."""
+    tx = generate_packet(b"FINE-CFO-AWGN-SWEEP", rate_mbps=6)
+    p_sig = float(np.mean(np.abs(tx) ** 2))
+    d0 = 150
+    t1_idx = d0 + 160 + N_GI2
+    rx_base = apply_timing_offset(tx, leading_zeros=d0, trailing_zeros=80)
+    cfo_true = 4_800.0
+    rx_cfo = apply_cfo(rx_base, cfo_hz=cfo_true)
+
+    rmses = {}
+    for snr_db in (0.0, 5.0, 10.0, 20.0):
+        rng = np.random.default_rng(100 + int(snr_db))
+        errs = []
+        for _ in range(40):
+            rx_noisy = apply_awgn(rx_cfo, snr_db=snr_db, rng=rng, signal_power=p_sig)
+            f_hat = estimate_fine_cfo(rx_noisy, t1_idx=t1_idx)
+            errs.append(f_hat - cfo_true)
+        rmses[snr_db] = float(np.sqrt(np.mean(np.square(errs))))
+
+    assert rmses[20.0] < rmses[10.0] < rmses[5.0] < rmses[0.0]
+    assert rmses[10.0] < 2_200.0
+    assert rmses[20.0] < 700.0
+
+
+def test_end_to_end_sync_pipeline_tasks_1_to_4():
+    """Full Tasks 1 -> 2 -> 3 -> 4 chain handles large CFOs (+250 kHz, -480 kHz)."""
+    tx = generate_packet(b"E2E-SYNC-PIPELINE-TEST", rate_mbps=12)
+    d0_true = 240
+    t1_true = d0_true + 160 + N_GI2
+
+    for cfo_true in (250_000.0, -480_000.0):
+        rng = np.random.default_rng(2026)
+        rx = apply_timing_offset(tx, leading_zeros=d0_true, trailing_zeros=80)
+        gain_lin = 10.0 ** (-10.0 / 20.0)
+        rx = apply_gain(rx, gain_lin)
+        p_rx = float(np.mean(np.abs(apply_gain(tx, gain_lin)) ** 2))
+        rx = apply_cfo(rx, cfo_hz=cfo_true)
+        rx = apply_awgn(rx, snr_db=20.0, rng=rng, signal_power=p_rx)
+
+        # Task 1: Coarse packet detection
+        det, d_hat, _ = detect_packet(rx)
+        assert det is True and d_hat is not None
+        assert d0_true - 32 <= d_hat <= d0_true
+
+        # Task 2: Coarse CFO estimation & compensation
+        p_stf, _, _, _ = stf_autocorrelation(rx)
+        f_coarse = estimate_coarse_cfo(p_stf, d_hat)
+        r_c = compensate_cfo(rx, f_coarse)
+        coarse_resid = abs(cfo_true - f_coarse)
+        assert coarse_resid < 10_000.0
+
+        # Task 3: Exact LTF T1 timing acquisition
+        t1_hat, t2_hat, _ = acquire_ltf_timing(
+            r_c, search_start=max(0, d_hat + 120), search_end=d_hat + 280
+        )
+        assert t1_hat == t1_true
+        assert t2_hat == t1_true + N_LTF_SYM
+
+        # Task 4: Fine CFO estimation & compensation
+        f_fine = estimate_fine_cfo(r_c, t1_idx=t1_hat)
+        f_total = f_coarse + f_fine
+        total_resid = abs(cfo_true - f_total)
+        assert total_resid < 2_000.0
+        assert total_resid < coarse_resid
+
+        r_fine = compensate_cfo(r_c, f_fine)
+        resid_check = estimate_fine_cfo(r_fine, t1_idx=t1_hat)
+        assert abs(resid_check) < 1e-6
+
+
+def test_estimate_fine_cfo_validation_and_zero_signal():
+    """Fine CFO validates inputs and returns 0.0 cleanly on zero-energy slices."""
+    zeros = np.zeros(400, dtype=np.complex128)
+    assert estimate_fine_cfo(zeros, t1_idx=192) == 0.0
+
+    with pytest.raises(ValueError):
+        estimate_fine_cfo(np.zeros((2, 200)), t1_idx=0)
+    with pytest.raises(ValueError):
+        estimate_fine_cfo(zeros, t1_idx=-1)
+    with pytest.raises(ValueError):
+        estimate_fine_cfo(zeros, t1_idx=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        estimate_fine_cfo(zeros, t1_idx=300)  # 300 + 128 > 400
+    with pytest.raises(ValueError):
+        estimate_fine_cfo(zeros, t1_idx=0, ltf_len=0)
+    with pytest.raises(ValueError):
+        estimate_fine_cfo(zeros, t1_idx=0, fs=0.0)
+
+
+# ---------------------------------------------------------------------------
+# Task 5: CP-Based OFDM Symbol Timing & Delay-Spread Analysis
+# ---------------------------------------------------------------------------
+
+
+def test_cp_correlation_and_known_symbol_boundaries():
+    """CP correlation peaks at true 80-sample OFDM symbol boundaries starting at d0 + 320."""
+    tx = generate_packet(b"A" * 24, rate_mbps=6)  # 1 SIGNAL + 8 DATA = 9 OFDM symbols
+    d0 = 180
+    rx = apply_timing_offset(tx, leading_zeros=d0, trailing_zeros=80)
+
+    p_cp, metric_cp = cp_correlation(rx)
+    assert len(p_cp) == len(rx) - N_CP - N_FFT + 1
+    assert len(metric_cp) == len(p_cp)
+    assert np.all((metric_cp >= 0.0) & (metric_cp <= 1.0))
+
+    # Preamble length is 320, so first OFDM data symbol starts at d0 + 320
+    sym_true = d0 + 320
+    sym_hat, score = estimate_cp_symbol_timing(
+        rx, num_symbols=6, search_start=d0 + 280, search_end=d0 + 380
+    )
+    assert sym_hat == sym_true
+    assert np.isclose(score[sym_true], 1.0, atol=1e-9)
+
+    # Multi-symbol timing remains consistent with magnitude mode
+    sym_mag, _ = estimate_cp_symbol_timing(
+        rx,
+        num_symbols=6,
+        search_start=d0 + 280,
+        search_end=d0 + 380,
+        metric_mode="magnitude",
+    )
+    assert sym_mag == sym_true
+
+
+def test_cp_symbol_timing_multisymbol_averaging_gain():
+    """Averaging CP correlation across >=6 symbols significantly cuts timing RMSE vs 1 symbol."""
+    tx = generate_packet(b"A" * 30, rate_mbps=6)  # 1 SIGNAL + 10 DATA = 11 OFDM symbols
+    p_sig = float(np.mean(np.abs(tx) ** 2))
+    d0 = 120
+    rx_base = apply_timing_offset(tx, leading_zeros=d0, trailing_zeros=80)
+    sym_true = d0 + 320
+
+    for snr_db in (5.0, 10.0):
+        rng = np.random.default_rng(500 + int(snr_db))
+        errs_1, errs_6 = [], []
+        for _ in range(50):
+            rx_noisy = apply_awgn(rx_base, snr_db=snr_db, rng=rng, signal_power=p_sig)
+            s1, _ = estimate_cp_symbol_timing(
+                rx_noisy, num_symbols=1, search_start=d0 + 280, search_end=d0 + 360
+            )
+            s6, _ = estimate_cp_symbol_timing(
+                rx_noisy, num_symbols=6, search_start=d0 + 280, search_end=d0 + 360
+            )
+            errs_1.append(s1 - sym_true)
+            errs_6.append(s6 - sym_true)
+
+        rmse_1 = float(np.sqrt(np.mean(np.square(errs_1))))
+        rmse_6 = float(np.sqrt(np.mean(np.square(errs_6))))
+        assert rmse_6 < rmse_1
+        assert rmse_6 <= 1.0
+
+
+def test_cp_delay_spread_and_valid_fft_window_isi():
+    """Verify exact ISI-free FFT window [D, N_CP] for D<=N_CP and unavoidable ISI for D>N_CP."""
+    rng = np.random.default_rng(52)
+    active_k = np.concatenate([DATA_SUBCARRIERS, PILOT_SUBCARRIERS])
+    active_bins = np.mod(active_k, N_FFT)
+
+    def build_qpsk_symbols(count: int):
+        syms_freq = []
+        time_syms = []
+        for _ in range(count):
+            bits = rng.integers(0, 2, size=len(DATA_SUBCARRIERS) * 2)
+            data_qpsk = map_bits_to_symbols(bits, "QPSK")
+            pilot_vals = np.array([1.0, 1.0, 1.0, -1.0], dtype=np.complex128)
+            X = subcarriers_to_ifft_bins(
+                active_k,
+                np.concatenate([data_qpsk, pilot_vals]),
+            )
+            x_time = np.fft.ifft(X)
+            x_cp = np.concatenate([x_time[-N_CP:], x_time])
+            syms_freq.append(X)
+            time_syms.append(x_cp)
+        return syms_freq, np.concatenate(time_syms)
+
+    syms_freq, tx_three = build_qpsk_symbols(3)
+    X2 = syms_freq[1]
+
+    def window_evm(rx_sig: np.ndarray, taps: np.ndarray, fft_offset: int) -> float:
+        # Target symbol 2 starts at N_SYM
+        start = N_SYM + fft_offset
+        y = rx_sig[start : start + N_FFT]
+        Y = np.fft.fft(y)
+        # True channel frequency response + circular timing shift b = N_CP - fft_offset
+        h_pad = np.zeros(N_FFT, dtype=np.complex128)
+        h_pad[: len(taps)] = taps
+        H = np.fft.fft(h_pad)
+        k_bins = np.arange(N_FFT)
+        b = N_CP - fft_offset
+        phase_ramp = np.exp(-1j * 2.0 * np.pi * k_bins * b / N_FFT)
+        # Ideal single-tap ZF equalization removes H * phase_ramp; residual is pure ISI/ICI
+        X_hat = Y[active_bins] / (H[active_bins] * phase_ramp[active_bins])
+        return float(np.sqrt(np.mean(np.abs(X_hat - X2[active_bins]) ** 2)))
+
+    # Case 1: Causal FIR with L_ch = 5 taps -> max echo lag D = 4 <= N_CP (16)
+    taps_short = np.array([0.75, 0.40, 0.25, 0.15, 0.10], dtype=np.complex128)
+    taps_short /= np.linalg.norm(taps_short)
+    rx_short = apply_multipath(tx_three, taps_short)
+    D_short = len(taps_short) - 1  # 4
+
+    for offset in range(D_short, N_CP + 1):
+        assert window_evm(rx_short, taps_short, offset) < 1e-12
+
+    # Too early (offset < D) suffers ISI from previous symbol
+    assert window_evm(rx_short, taps_short, 0) > 0.05
+    # Too late (offset > N_CP) spills into next symbol
+    assert window_evm(rx_short, taps_short, N_CP + 2) > 0.05
+
+    # Case 2: Excessive delay spread L_ch = 21 taps -> D = 20 > N_CP (16): NO ISI-free window exists
+    taps_long = np.zeros(21, dtype=np.complex128)
+    taps_long[0] = 0.8
+    taps_long[20] = 0.6
+    rx_long = apply_multipath(tx_three, taps_long)
+    min_evm = min(window_evm(rx_long, taps_long, off) for off in range(0, N_SYM - N_FFT + 1))
+    assert min_evm > 0.10
+
+
+def test_cp_correlation_and_timing_validation():
+    """CP correlation and symbol timing reject invalid inputs and handle zero signal."""
+    zeros = np.zeros(200, dtype=np.complex128)
+    p_cp, m_cp = cp_correlation(zeros)
+    assert np.all(p_cp == 0.0)
+    assert np.all(m_cp == 0.0)
+
+    with pytest.raises(ValueError):
+        cp_correlation(np.zeros((2, 100)))
+    with pytest.raises(ValueError):
+        cp_correlation(np.zeros(50, dtype=np.complex128))
+    with pytest.raises(ValueError):
+        estimate_cp_symbol_timing(zeros, num_symbols=0)
+    with pytest.raises(ValueError):
+        estimate_cp_symbol_timing(zeros, metric_mode="bad")
+    with pytest.raises(ValueError):
+        estimate_cp_symbol_timing(zeros, search_start=150, search_end=100)
+    with pytest.raises(ValueError):
+        estimate_cp_symbol_timing(zeros, num_symbols=5)  # exceeds signal length

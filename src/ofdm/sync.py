@@ -1,11 +1,11 @@
 """
-Synchronization Front-End for IEEE 802.11a OFDM Receiver.
-Reference: CIE 478 Project Specification, Sections 4.1 (STF Packet Detection)
-& 4.2 (Coarse CFO Estimation and Compensation).
+Synchronization Front-End and Precision Sync Modules for IEEE 802.11a OFDM Receiver.
+Reference: CIE 478 Project Specification, Sections 4.1 (STF Packet Detection),
+4.2 (Coarse CFO), 4.3 (LTF Timing), 4.4 (Fine CFO), & 4.5 (CP Symbol Timing).
 """
 
 import numpy as np
-from ofdm.constants import FS, N_CP, N_LTF_SYM, N_STF_PERIOD
+from ofdm.constants import FS, N_CP, N_FFT, N_LTF_SYM, N_STF_PERIOD, N_SYM
 from ofdm.preamble import generate_ltf
 
 
@@ -438,3 +438,228 @@ def acquire_ltf_timing(
     t1_idx = start + chosen_offset
     t2_idx = t1_idx + ref_len
     return t1_idx, t2_idx, metric
+
+
+# ---------------------------------------------------------------------------
+# Milestone 3 — Task 4: Fine CFO Estimation Using the LTF
+# ---------------------------------------------------------------------------
+def estimate_fine_cfo(
+    signal: np.ndarray,
+    t1_idx: int,
+    ltf_len: int = N_LTF_SYM,
+    fs: float = FS,
+) -> float:
+    """
+    Estimate fine residual CFO using the two consecutive 64-sample LTF symbols (T1 and T2).
+
+    Equation (CIE 478 Section 4.4, N_LTF = 64):
+        P_LTF(d) = sum_{n=0}^{63} r_c[d + n + 64] * conj(r_c[d + n])
+        delta_f_fine = (fs / (2 * pi * 64)) * arg(P_LTF(d))
+
+    For fs = 20 MHz and N_LTF = 64, the unambiguous residual CFO range is
+    [-fs / (2 * 64), +fs / (2 * 64)] = [-156.25 kHz, +156.25 kHz].
+
+    Important:
+        `t1_idx` must point to the start of the first 64-sample LTF symbol (T1),
+        not to the preceding 32-sample guard interval GI2 (which can contain STF echoes).
+
+    Parameters
+    ----------
+    signal : np.ndarray
+        1D complex baseband received stream (typically coarse-CFO compensated r_c[n]).
+    t1_idx : int
+        Starting sample index of the first 64-sample LTF symbol (T1).
+    ltf_len : int, optional
+        Single LTF symbol length in samples (default: 64).
+    fs : float, optional
+        Baseband sampling rate in Hz (default: 20e6).
+
+    Returns
+    -------
+    fine_cfo_hz : float
+        Estimated residual CFO in Hz within [-fs / (2 * ltf_len), +fs / (2 * ltf_len)].
+    """
+    r = np.asarray(signal, dtype=np.complex128)
+    if r.ndim != 1:
+        raise ValueError("signal must be a 1D array.")
+    if isinstance(t1_idx, bool) or not isinstance(t1_idx, (int, np.integer)):
+        raise ValueError("t1_idx must be an integer.")
+    d = int(t1_idx)
+    if d < 0:
+        raise ValueError("t1_idx must be non-negative.")
+    if ltf_len <= 0:
+        raise ValueError("ltf_len must be a positive integer.")
+    if fs <= 0:
+        raise ValueError("fs must be positive.")
+    if d + 2 * ltf_len > len(r):
+        raise ValueError(
+            f"LTF slice [{d}:{d + 2 * ltf_len}] exceeds signal length ({len(r)})."
+        )
+
+    t1 = r[d : d + ltf_len]
+    t2 = r[d + ltf_len : d + 2 * ltf_len]
+    p_ltf = np.sum(t2 * np.conj(t1))
+    if np.abs(p_ltf) == 0.0:
+        return 0.0
+    return float((fs / (2.0 * np.pi * ltf_len)) * np.angle(p_ltf))
+
+
+# ---------------------------------------------------------------------------
+# Milestone 3 — Task 5: CP-Based OFDM Symbol Timing
+# ---------------------------------------------------------------------------
+def cp_correlation(
+    signal: np.ndarray,
+    cp_len: int = N_CP,
+    fft_len: int = N_FFT,
+    energy_eps: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Compute the Cyclic Prefix (CP) sliding correlation P_CP(d) and normalized metric M_CP(d).
+
+    Equations (CIE 478 Section 4.5, N_CP = 16, N_FFT = 64):
+        P_CP(d) = sum_{n=0}^{N_CP-1} r[d + n + N_FFT] * conj(r[d + n])
+        E_1(d)  = sum_{n=0}^{N_CP-1} |r[d + n]|^2
+        E_2(d)  = sum_{n=0}^{N_CP-1} |r[d + n + N_FFT]|^2
+        M_CP(d) = |P_CP(d)|^2 / (E_1(d) * E_2(d))  if E_1(d) > eps and E_2(d) > eps else 0
+
+    Parameters
+    ----------
+    signal : np.ndarray
+        1D complex baseband received sample stream.
+    cp_len : int, optional
+        Cyclic prefix length N_CP in samples (default: 16).
+    fft_len : int, optional
+        Useful OFDM symbol length N_FFT in samples (default: 64).
+    energy_eps : float, optional
+        Minimum energy floor to guard against zero/very low energy (default: 1e-12).
+
+    Returns
+    -------
+    p_cp : np.ndarray (complex128)
+        Complex CP correlation P_CP(d) of length len(signal) - cp_len - fft_len + 1.
+    metric_cp : np.ndarray (float64)
+        Energy-normalized CP correlation metric M_CP(d) in [0.0, 1.0].
+    """
+    r = np.asarray(signal, dtype=np.complex128)
+    if r.ndim != 1:
+        raise ValueError("signal must be a 1D array.")
+    if cp_len <= 0:
+        raise ValueError("cp_len must be a positive integer.")
+    if fft_len <= 0:
+        raise ValueError("fft_len must be a positive integer.")
+    if len(r) < cp_len + fft_len:
+        raise ValueError(
+            f"signal length ({len(r)}) must be at least cp_len + fft_len ({cp_len + fft_len})."
+        )
+
+    prod = r[fft_len:] * np.conj(r[:-fft_len])
+    power = np.abs(r) ** 2
+    kernel = np.ones(cp_len, dtype=np.float64)
+
+    p_cp = np.convolve(prod, kernel, mode="valid")
+    e1 = np.convolve(power[:-fft_len], kernel, mode="valid")
+    e2 = np.convolve(power[fft_len:], kernel, mode="valid")
+
+    denom = e1 * e2
+    metric_cp = np.zeros_like(denom, dtype=np.float64)
+    valid = (e1 > energy_eps) & (e2 > energy_eps)
+    metric_cp[valid] = (np.abs(p_cp[valid]) ** 2) / denom[valid]
+    metric_cp = np.clip(metric_cp, 0.0, 1.0)
+    return p_cp, metric_cp
+
+
+def estimate_cp_symbol_timing(
+    signal: np.ndarray,
+    num_symbols: int = 1,
+    symbol_len: int = N_SYM,
+    cp_len: int = N_CP,
+    fft_len: int = N_FFT,
+    search_start: int = 0,
+    search_end: int | None = None,
+    metric_mode: str = "normalized",
+    energy_eps: float = 1e-12,
+) -> tuple[int, np.ndarray]:
+    """
+    Estimate OFDM symbol start timing using CP periodicity, optionally averaged
+    across `num_symbols` consecutive symbols separated by `symbol_len` (80 samples).
+
+    Note (CIE 478 Section 4.5):
+        CP-based timing is intended for OFDM symbol timing and tracking rather than
+        standalone initial packet acquisition, because a single 16-sample CP over
+        unknown data has much lower SNR than the 64-sample LTF matched filter.
+
+    Parameters
+    ----------
+    signal : np.ndarray
+        1D complex baseband sample stream containing one or more OFDM symbols.
+    num_symbols : int, optional
+        Number of consecutive symbols (spaced by `symbol_len`) to average (default: 1).
+    symbol_len : int, optional
+        Total OFDM symbol length in samples (default: 80 = N_CP + N_FFT).
+    cp_len : int, optional
+        Cyclic prefix length N_CP (default: 16).
+    fft_len : int, optional
+        Useful symbol length N_FFT (default: 64).
+    search_start : int, optional
+        Inclusive start index for candidate symbol start `d` (default: 0).
+    search_end : int | None, optional
+        Exclusive end index for candidate symbol start `d` (default: None -> max valid).
+    metric_mode : str, optional
+        `"normalized"` (averages M_CP) or `"magnitude"` (averages |P_CP|) (default: `"normalized"`).
+    energy_eps : float, optional
+        Minimum energy floor passed to `cp_correlation` (default: 1e-12).
+
+    Returns
+    -------
+    sym_start : int
+        Estimated start index of the first OFDM symbol (beginning of its CP) in `[search_start, search_end)`.
+    score : np.ndarray (float64)
+        1D timing metric array over all valid candidate indices `[0, max_end)`.
+    """
+    if isinstance(num_symbols, bool) or not isinstance(num_symbols, (int, np.integer)):
+        raise ValueError("num_symbols must be an integer.")
+    n_sym = int(num_symbols)
+    if n_sym <= 0:
+        raise ValueError("num_symbols must be >= 1.")
+    if symbol_len <= 0:
+        raise ValueError("symbol_len must be a positive integer.")
+    if metric_mode not in ("normalized", "magnitude"):
+        raise ValueError("metric_mode must be 'normalized' or 'magnitude'.")
+    if isinstance(search_start, bool) or not isinstance(search_start, (int, np.integer)):
+        raise ValueError("search_start must be an integer.")
+    start = int(search_start)
+    if start < 0:
+        raise ValueError("search_start must be non-negative.")
+
+    p_cp, metric_cp = cp_correlation(
+        signal, cp_len=cp_len, fft_len=fft_len, energy_eps=energy_eps
+    )
+    base = metric_cp if metric_mode == "normalized" else np.abs(p_cp)
+
+    span = (n_sym - 1) * symbol_len
+    max_end = len(base) - span
+    if max_end <= 0:
+        raise ValueError(
+            f"signal is too short for {n_sym} symbols of length {symbol_len}."
+        )
+
+    score = np.zeros(max_end, dtype=np.float64)
+    for m in range(n_sym):
+        shift = m * symbol_len
+        score += base[shift : shift + max_end]
+    score /= float(n_sym)
+
+    if search_end is None:
+        end = max_end
+    else:
+        if isinstance(search_end, bool) or not isinstance(search_end, (int, np.integer)):
+            raise ValueError("search_end must be an integer or None.")
+        end = int(search_end)
+
+    if end <= start or end > max_end:
+        raise ValueError(
+            f"Invalid search window [{start}, {end}); must satisfy 0 <= start < end <= {max_end}."
+        )
+
+    sym_start = start + int(np.argmax(score[start:end]))
+    return sym_start, score
