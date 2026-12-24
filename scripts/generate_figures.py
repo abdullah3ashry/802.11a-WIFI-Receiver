@@ -22,6 +22,7 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import FixedFormatter, FixedLocator
 import numpy as np
 
+import math
 from ofdm.channel import (
     apply_awgn,
     apply_cfo,
@@ -40,7 +41,23 @@ from ofdm.constants import (
     N_STF_PERIOD,
     N_SYM,
     PILOT_SUBCARRIERS,
+    RATE_PARAMS,
     subcarriers_to_ifft_bins,
+)
+from ofdm.decoder import (
+    deinterleave,
+    demap_symbols_hard,
+    demap_symbols_soft,
+    recover_psdu,
+    viterbi_decode,
+)
+from ofdm.equalizer import (
+    ACTIVE_SUBCARRIERS,
+    equalize_mmse,
+    equalize_zf,
+    estimate_channel_ltf,
+    remove_cp_and_fft,
+    track_pilot_phase,
 )
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
 from ofdm.sync import (
@@ -1443,6 +1460,180 @@ def make_fine_cfo_figure(out_path: Path) -> dict:
     }
 
 
+def make_equalizer_verification_figure(out_path: Path) -> dict:
+    """Render Task 6 verification: LTF channel est., ZF vs MMSE, & pilot tracking (Fig. 8)."""
+    ltf, _ = generate_ltf()
+    active_bins = ACTIVE_SUBCARRIERS % N_FFT
+    data_bins = DATA_SUBCARRIERS % N_FFT
+    pilot_bins = PILOT_SUBCARRIERS % N_FFT
+
+    h_taps = np.array(
+        [0.85, 0.45 * np.exp(-1j * 0.8), 0.25 * np.exp(1j * 1.4), 0.12 * np.exp(-1j * 2.1)],
+        dtype=np.complex128,
+    )
+    h_taps /= np.sqrt(np.sum(np.abs(h_taps) ** 2))
+    h_true_full = np.fft.fft(h_taps, n=N_FFT)
+    h_true_active = h_true_full[active_bins]
+
+    # Panel 1: Subcarrier response at 15 dB AWGN
+    rx_ltf_clean = apply_multipath(ltf, h_taps)[: len(ltf)]
+    ltf_pwr = float(np.mean(np.abs(rx_ltf_clean) ** 2))
+    rx_ltf_15 = apply_awgn(rx_ltf_clean, snr_db=15.0, rng=4001, signal_power=ltf_pwr)
+    h_est_2sym, _ = estimate_channel_ltf(rx_ltf_15[32:96], rx_ltf_15[96:160])
+    h_est_1sym, _ = estimate_channel_ltf(rx_ltf_15[32:96], rx_ltf_15[32:96])
+
+    # Panel 2: LTF MSE vs SNR (2-sym vs 1-sym vs theory)
+    snrs_mse = np.array([0.0, 5.0, 10.0, 15.0, 20.0, 25.0])
+    mse_2sym = []
+    mse_1sym = []
+    mse_theory_2sym = []
+    for snr_db in snrs_mse:
+        e2, e1 = [], []
+        for trial in range(80):
+            noisy = apply_awgn(
+                rx_ltf_clean, snr_db=float(snr_db), rng=4100 + int(snr_db) * 100 + trial,
+                signal_power=ltf_pwr,
+            )
+            h2, _ = estimate_channel_ltf(noisy[32:96], noisy[96:160])
+            h1, _ = estimate_channel_ltf(noisy[32:96], noisy[32:96])
+            e2.append(np.mean(np.abs(h2[active_bins] - h_true_active) ** 2))
+            e1.append(np.mean(np.abs(h1[active_bins] - h_true_active) ** 2))
+        mse_2sym.append(float(np.mean(e2)))
+        mse_1sym.append(float(np.mean(e1)))
+        sigma_w2 = N_FFT * ltf_pwr / (10.0 ** (snr_db / 10.0))
+        mse_theory_2sym.append(0.5 * sigma_w2)
+
+    # Panel 3: Deep spectral null ZF vs MMSE symbol MSE vs SNR (16-QAM)
+    h_null = np.array([1.0, -0.95], dtype=np.complex128)
+    rng_sym = np.random.default_rng(77)
+    tx_bits = rng_sym.integers(0, 2, size=48 * 4, dtype=np.uint8)
+    tx_16qam = map_bits_to_symbols(tx_bits, "16-QAM")
+    from ofdm.tx import modulate_ofdm_symbol
+    sym_16qam = modulate_ofdm_symbol(tx_16qam, symbol_index=1)
+    rx_combo_clean = np.concatenate(
+        [apply_multipath(ltf, h_null)[: len(ltf)], apply_multipath(sym_16qam, h_null)[:N_SYM]]
+    )
+    combo_pwr = float(np.mean(np.abs(rx_combo_clean) ** 2))
+    zf_mse_curve, mmse_mse_curve = [], []
+    for snr_db in snrs_mse:
+        ez, em = [], []
+        for trial in range(80):
+            noisy = apply_awgn(
+                rx_combo_clean, snr_db=float(snr_db), rng=4500 + int(snr_db) * 100 + trial,
+                signal_power=combo_pwr,
+            )
+            h_n, nv_n = estimate_channel_ltf(noisy[32:96], noisy[96:160])
+            _, y_d, _ = remove_cp_and_fft(noisy[160:240])
+            h_d = h_n[data_bins]
+            ez.append(np.mean(np.abs(equalize_zf(y_d, h_d) - tx_16qam) ** 2))
+            em.append(np.mean(np.abs(equalize_mmse(y_d, h_d, noise_var=nv_n) - tx_16qam) ** 2))
+        zf_mse_curve.append(float(np.mean(ez)))
+        mmse_mse_curve.append(float(np.mean(em)))
+
+    # Panel 4: 16-QAM constellation before vs after pilot phase tracking (1200 Hz residual CFO)
+    payload = b"CIE478-PILOT-SCATTER-" * 7  # 147 bytes -> 13 DATA symbols at 24 Mbps
+    pkt = generate_packet(payload, rate_mbps=24)
+    rx_mp_pkt = apply_multipath(pkt, h_taps)[: len(pkt)]
+    pkt_pwr = float(np.mean(np.abs(rx_mp_pkt) ** 2))
+    rx_cfo_pkt = apply_cfo(rx_mp_pkt, cfo_hz=1200.0, fs=FS)
+    rx_noisy_pkt = apply_awgn(rx_cfo_pkt, snr_db=20.0, rng=4900, signal_power=pkt_pwr)
+
+    h_pkt, _ = estimate_channel_ltf(rx_noisy_pkt[192:256], rx_noisy_pkt[256:320])
+    h_d_pkt = h_pkt[data_bins]
+    h_p_pkt = h_pkt[pilot_bins]
+    n_data_syms = (len(pkt) - 400) // N_SYM
+    before_pts, after_pts, tx_ref_pts = [], [], []
+    for m in range(n_data_syms):
+        s0 = 400 + m * N_SYM
+        _, tx_d, _ = remove_cp_and_fft(pkt[s0 : s0 + N_SYM])
+        _, rx_d, rx_p = remove_cp_and_fft(rx_noisy_pkt[s0 : s0 + N_SYM])
+        eq_d = equalize_zf(rx_d, h_d_pkt)
+        eq_p = equalize_zf(rx_p, h_p_pkt)
+        corr_d, _ = track_pilot_phase(
+            eq_d, eq_p, symbol_index=m + 1, pilot_weights=np.abs(h_p_pkt) ** 2
+        )
+        before_pts.append(eq_d)
+        after_pts.append(corr_d)
+        tx_ref_pts.append(tx_d)
+    before_all = np.concatenate(before_pts)
+    after_all = np.concatenate(after_pts)
+    tx_all = np.concatenate(tx_ref_pts)
+    mse_before_track = float(np.mean(np.abs(before_all - tx_all) ** 2))
+    mse_after_track = float(np.mean(np.abs(after_all - tx_all) ** 2))
+
+    # Build Figure 8
+    fig, axes = plt.subplots(2, 2, figsize=(12.4, 8.2))
+    fig.suptitle(
+        "Task 6 Verification: LTF Channel Estimation, ZF vs. MMSE, and Pilot Phase Tracking",
+        fontsize=12.5, fontweight="bold",
+    )
+
+    # Top-left: Channel response
+    ax = axes[0, 0]
+    ax.plot(ACTIVE_SUBCARRIERS, 20.0 * np.log10(np.abs(h_true_active)), "k-", linewidth=1.8, label="True |H[k]|")
+    ax.plot(ACTIVE_SUBCARRIERS, 20.0 * np.log10(np.abs(h_est_1sym[active_bins])), color="#ff7f0e", linestyle=":", linewidth=1.2, alpha=0.85, label="1-Symbol LTF Est.")
+    ax.plot(ACTIVE_SUBCARRIERS, 20.0 * np.log10(np.abs(h_est_2sym[active_bins])), color="#1f77b4", marker="o", markersize=2.8, linewidth=1.2, label="2-Symbol Avg LTF Est.")
+    ax.set_title("LTF Channel Magnitude Estimate (4-Tap Multipath, 15 dB AWGN)")
+    ax.set_xlabel("Subcarrier Index k")
+    ax.set_ylabel("|H[k]| (dB)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="lower right", fontsize=8.0)
+
+    # Top-right: Channel MSE vs SNR
+    ax = axes[0, 1]
+    ax.semilogy(snrs_mse, mse_1sym, "o--", color="#ff7f0e", linewidth=1.5, markersize=5, label="1-Symbol LTF MSE")
+    ax.semilogy(snrs_mse, mse_2sym, "s-", color="#1f77b4", linewidth=1.7, markersize=5, label="2-Symbol Avg LTF MSE (~3 dB gain)")
+    ax.semilogy(snrs_mse, mse_theory_2sym, "k:", linewidth=1.3, label=r"Theory ($\sigma_W^2 / 2$)")
+    ax.set_title("Channel Estimation MSE vs. SNR (80 Trials/SNR)")
+    ax.set_xlabel("Time-Domain SNR (dB)")
+    ax.set_ylabel("Mean-Square Error E[|H_hat - H|^2]")
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(loc="upper right", fontsize=8.0)
+
+    # Bottom-left: Deep null ZF vs MMSE
+    ax = axes[1, 0]
+    ax.semilogy(snrs_mse, zf_mse_curve, "o--", color="#d62728", linewidth=1.6, markersize=5, label="Zero-Forcing (ZF)")
+    ax.semilogy(snrs_mse, mmse_mse_curve, "s-", color="#2ca02c", linewidth=1.8, markersize=5, label="MMSE (using LTF noise_var)")
+    ax.set_title("Deep Spectral Null (h = [1, -0.95]): Equalized 16-QAM MSE")
+    ax.set_xlabel("Time-Domain SNR (dB)")
+    ax.set_ylabel("Equalized Symbol MSE")
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(loc="upper right", fontsize=8.0)
+
+    # Bottom-right: Pilot tracking scatter
+    ax = axes[1, 1]
+    ax.scatter(before_all.real, before_all.imag, s=11, alpha=0.45, color="#d62728", label=f"No Pilot Track (MSE={mse_before_track:.4f})")
+    ax.scatter(after_all.real, after_all.imag, s=11, alpha=0.65, color="#1f77b4", label=f"With Pilot Track (MSE={mse_after_track:.4f})")
+    ideal_16 = map_bits_to_symbols(
+        np.array([(v >> (3 - b)) & 1 for v in range(16) for b in range(4)], dtype=np.uint8),
+        "16-QAM",
+    )
+    ax.scatter(ideal_16.real, ideal_16.imag, s=65, marker="+", linewidths=1.5, color="black", zorder=5, label="Ideal 16-QAM")
+    ax.set_title("24 Mbit/s 16-QAM Under 1200 Hz Residual CFO + Multipath (20 dB)")
+    ax.set_xlabel("In-Phase (I)")
+    ax.set_ylabel("Quadrature (Q)")
+    ax.set_xlim(-1.50, 1.50)
+    ax.set_ylim(-1.45, 1.92)
+    ax.set_aspect("equal")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="upper center", fontsize=7.6, ncol=2)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "mse_1sym_10db": mse_1sym[2],
+        "mse_2sym_10db": mse_2sym[2],
+        "zf_mse_10db": zf_mse_curve[2],
+        "mmse_mse_10db": mmse_mse_curve[2],
+        "zf_mse_15db": zf_mse_curve[3],
+        "mmse_mse_15db": mmse_mse_curve[3],
+        "mse_before_track": mse_before_track,
+        "mse_after_track": mse_after_track,
+    }
+
+
 def make_cp_symbol_timing_figure(out_path: Path) -> dict:
     """Render Task 5 CP symbol timing waveforms, multi-symbol gain, FFT window ISI, & burst robustness."""
     rng = np.random.default_rng(2026)
@@ -1601,6 +1792,176 @@ def make_cp_symbol_timing_figure(out_path: Path) -> dict:
     }
 
 
+def make_decoder_verification_figure(out_path: Path) -> dict:
+    """Render Task 7 verification: Hard vs. Soft Viterbi & CSI weighting BER curves (Fig. 9)."""
+    data_bins = DATA_SUBCARRIERS % N_FFT
+    pilot_bins = PILOT_SUBCARRIERS % N_FFT
+
+    def _run_awgn_ber(rate_mbps: int, snrs: np.ndarray, n_pkts: int, payload_len: int, seed_base: int) -> tuple[list[float], list[float], int]:
+        p = RATE_PARAMS[rate_mbps]
+        rng = np.random.default_rng(seed_base)
+        ber_hard, ber_soft = [], []
+        total_bits = n_pkts * payload_len * 8
+        for idx_s, snr_db in enumerate(snrs):
+            err_h = 0
+            err_s = 0
+            for pkt_i in range(n_pkts):
+                msg_bytes = rng.integers(0, 256, size=payload_len, dtype=np.uint8).tobytes()
+                pkt = generate_packet(msg_bytes, rate_mbps=rate_mbps)
+                pkt_pwr = float(np.mean(np.abs(pkt) ** 2))
+                rx = apply_awgn(pkt, snr_db=float(snr_db), rng=seed_base + idx_s * 1000 + pkt_i, signal_power=pkt_pwr)
+                n_sym = (len(pkt) - 400) // N_SYM
+                h_chunks, s_chunks = [], []
+                for m in range(n_sym):
+                    s0 = 400 + m * N_SYM
+                    _, yd, _ = remove_cp_and_fft(rx[s0 : s0 + N_SYM])
+                    h_chunks.append(demap_symbols_hard(yd, p["modulation"]))
+                    s_chunks.append(demap_symbols_soft(yd, p["modulation"]))
+                dec_h = viterbi_decode(deinterleave(np.concatenate(h_chunks), p["n_bpsc"], p["n_cbps"]), p["coding_rate"], soft=False, terminated=False)
+                dec_s = viterbi_decode(deinterleave(np.concatenate(s_chunks), p["n_bpsc"], p["n_cbps"]), p["coding_rate"], soft=True, terminated=False)
+                psdu_h, _ = recover_psdu(dec_h, payload_len)
+                psdu_s, _ = recover_psdu(dec_s, payload_len)
+                tx_arr = np.unpackbits(np.frombuffer(msg_bytes, dtype=np.uint8), bitorder="little")
+                err_h += int(np.sum(tx_arr != np.unpackbits(np.frombuffer(psdu_h, dtype=np.uint8), bitorder="little")))
+                err_s += int(np.sum(tx_arr != np.unpackbits(np.frombuffer(psdu_s, dtype=np.uint8), bitorder="little")))
+            ber_hard.append(err_h / total_bits)
+            ber_soft.append(err_s / total_bits)
+        return ber_hard, ber_soft, total_bits
+
+    snrs_awgn = np.array([-2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0])
+    b6_h, b6_s, nbits_awgn = _run_awgn_ber(6, snrs_awgn, n_pkts=30, payload_len=48, seed_base=51000)
+    b18_h, b18_s, _ = _run_awgn_ber(18, snrs_awgn, n_pkts=30, payload_len=48, seed_base=52000)
+    b54_h, b54_s, _ = _run_awgn_ber(54, snrs_awgn, n_pkts=30, payload_len=48, seed_base=52500)
+
+    # Panel 2: Deep spectral null (h = [1, -0.95]) at 24 Mbps (16-QAM R=1/2)
+    h_null = np.array([1.0, -0.95], dtype=np.complex128)
+    p24 = RATE_PARAMS[24]
+    snrs_mp = np.array([6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0])
+    n_pkts_mp = 30
+    payload_mp = 48
+    total_bits_mp = n_pkts_mp * payload_mp * 8
+    rng_mp = np.random.default_rng(53000)
+    mp_zf_hard, mp_zf_soft, mp_zf_csi, mp_mmse_hard = [], [], [], []
+
+    for idx_s, snr_db in enumerate(snrs_mp):
+        eh_zf = es_zf = es_csi = eh_mmse = 0
+        for pkt_i in range(n_pkts_mp):
+            msg_bytes = rng_mp.integers(0, 256, size=payload_mp, dtype=np.uint8).tobytes()
+            pkt = generate_packet(msg_bytes, rate_mbps=24)
+            rx_mp = apply_multipath(pkt, h_null)[: len(pkt)]
+            sig_pwr = float(np.mean(np.abs(rx_mp) ** 2))
+            rx_n = apply_awgn(rx_mp, snr_db=float(snr_db), rng=54000 + idx_s * 1000 + pkt_i, signal_power=sig_pwr)
+            h_est, nv_est = estimate_channel_ltf(rx_n[192:256], rx_n[256:320])
+            h_d = h_est[data_bins]
+            h_p = h_est[pilot_bins]
+            csi_w = np.abs(h_d) ** 2
+            p_w = np.abs(h_p) ** 2
+            n_sym = (len(pkt) - 400) // N_SYM
+
+            c_zf_h, c_zf_s, c_zf_csi, c_mmse_h = [], [], [], []
+            for m in range(n_sym):
+                s0 = 400 + m * N_SYM
+                _, yd, yp = remove_cp_and_fft(rx_n[s0 : s0 + N_SYM])
+                ed_zf, _ = track_pilot_phase(equalize_zf(yd, h_d), equalize_zf(yp, h_p), m + 1, pilot_weights=p_w)
+                ed_mmse, _ = track_pilot_phase(equalize_mmse(yd, h_d, nv_est), equalize_mmse(yp, h_p, nv_est), m + 1, pilot_weights=p_w)
+                c_zf_h.append(demap_symbols_hard(ed_zf, p24["modulation"]))
+                c_zf_s.append(demap_symbols_soft(ed_zf, p24["modulation"]))
+                c_zf_csi.append(demap_symbols_soft(ed_zf, p24["modulation"], csi_weights=csi_w))
+                c_mmse_h.append(demap_symbols_hard(ed_mmse, p24["modulation"]))
+
+            tx_arr = np.unpackbits(np.frombuffer(msg_bytes, dtype=np.uint8), bitorder="little")
+            for acc, chunks, is_soft in (
+                (0, c_zf_h, False),
+                (1, c_zf_s, True),
+                (2, c_zf_csi, True),
+                (3, c_mmse_h, False),
+            ):
+                dec = viterbi_decode(deinterleave(np.concatenate(chunks), p24["n_bpsc"], p24["n_cbps"]), p24["coding_rate"], soft=is_soft, terminated=False)
+                psdu_out, _ = recover_psdu(dec, payload_mp)
+                errs = int(np.sum(tx_arr != np.unpackbits(np.frombuffer(psdu_out, dtype=np.uint8), bitorder="little")))
+                if acc == 0:
+                    eh_zf += errs
+                elif acc == 1:
+                    es_zf += errs
+                elif acc == 2:
+                    es_csi += errs
+                else:
+                    eh_mmse += errs
+
+        mp_zf_hard.append(eh_zf / total_bits_mp)
+        mp_zf_soft.append(es_zf / total_bits_mp)
+        mp_zf_csi.append(es_csi / total_bits_mp)
+        mp_mmse_hard.append(eh_mmse / total_bits_mp)
+
+    def _plot_ber(ax: plt.Axes, x: np.ndarray, y: list[float], floor: float, color: str, ls: str, marker: str, label: str) -> None:
+        y_arr = np.asarray(y, dtype=np.float64)
+        pos = y_arr > 0
+        if np.any(pos):
+            ax.semilogy(x[pos], y_arr[pos], linestyle=ls, marker=marker, markersize=5, linewidth=1.6, color=color, label=label)
+        if np.any(~pos):
+            ax.semilogy(
+                x[~pos], np.full(int(np.sum(~pos)), floor),
+                marker="v", linestyle="None", markersize=6.5, markerfacecolor="white",
+                markeredgecolor=color, markeredgewidth=1.4,
+                label=None if np.any(pos) else f"{label} (0 err)",
+            )
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 4.9))
+    fig.suptitle(
+        "Task 7 Verification: Hard vs. Soft-Decision Viterbi Decoding and CSI Subcarrier Weighting",
+        fontsize=12.0, fontweight="bold",
+    )
+
+    floor_awgn = 0.5 / nbits_awgn
+    _plot_ber(ax1, snrs_awgn, b6_h, floor_awgn, color="#1f77b4", ls="--", marker="o", label="6 Mbps (BPSK R=1/2) Hard")
+    _plot_ber(ax1, snrs_awgn, b6_s, floor_awgn, color="#1f77b4", ls="-", marker="s", label="6 Mbps (BPSK R=1/2) Soft")
+    _plot_ber(ax1, snrs_awgn, b18_h, floor_awgn, color="#d62728", ls="--", marker="^", label="18 Mbps (QPSK R=3/4) Hard")
+    _plot_ber(ax1, snrs_awgn, b18_s, floor_awgn, color="#d62728", ls="-", marker="D", label="18 Mbps (QPSK R=3/4) Soft")
+    _plot_ber(ax1, snrs_awgn, b54_h, floor_awgn, color="#2ca02c", ls="--", marker="P", label="54 Mbps (64-QAM R=3/4) Hard")
+    _plot_ber(ax1, snrs_awgn, b54_s, floor_awgn, color="#2ca02c", ls="-", marker="*", label="54 Mbps (64-QAM R=3/4) Soft")
+    ax1.axhline(1.0 / nbits_awgn, color="gray", linestyle=":", linewidth=1.0, label=f"1-error floor ({1/nbits_awgn:.1e}); \u25bd=0 err")
+    ax1.set_title(f"AWGN Coded BER ({nbits_awgn:,} bits/SNR)")
+    ax1.set_xlabel("Time-Domain SNR (dB)")
+    ax1.set_ylabel("Coded Bit Error Rate (BER)")
+    ax1.set_ylim(2e-5, 0.7)
+    ax1.grid(True, which="both", alpha=0.25)
+    ax1.legend(loc="lower left", fontsize=7.0)
+
+    floor_mp = 0.5 / total_bits_mp
+    _plot_ber(ax2, snrs_mp, mp_zf_hard, floor_mp, color="#d62728", ls="--", marker="o", label="ZF + Hard Viterbi")
+    _plot_ber(ax2, snrs_mp, mp_mmse_hard, floor_mp, color="#ff7f0e", ls="-.", marker="^", label="MMSE + Hard Viterbi")
+    _plot_ber(ax2, snrs_mp, mp_zf_soft, floor_mp, color="#9467bd", ls=":", marker="D", label="ZF + Unweighted Soft Viterbi")
+    _plot_ber(ax2, snrs_mp, mp_zf_csi, floor_mp, color="#2ca02c", ls="-", marker="s", label="ZF + CSI Soft Viterbi (|H[k]|^2)")
+    ax2.axhline(1.0 / total_bits_mp, color="gray", linestyle=":", linewidth=1.0, label=f"1-error floor ({1/total_bits_mp:.1e}); \u25bd=0 err")
+    ax2.set_title("Deep Null (h = [1, -0.95]), 24 Mbit/s 16-QAM R=1/2")
+    ax2.set_xlabel("Time-Domain SNR (dB)")
+    ax2.set_ylabel("Coded Bit Error Rate (BER)")
+    ax2.set_ylim(2e-5, 0.6)
+    ax2.grid(True, which="both", alpha=0.25)
+    ax2.legend(loc="lower left", fontsize=7.6)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "snrs_awgn": snrs_awgn.tolist(),
+        "b6_h": b6_h,
+        "b6_s": b6_s,
+        "b18_h": b18_h,
+        "b18_s": b18_s,
+        "b54_h": b54_h,
+        "b54_s": b54_s,
+        "nbits_awgn": nbits_awgn,
+        "snrs_mp": snrs_mp.tolist(),
+        "mp_zf_hard": mp_zf_hard,
+        "mp_mmse_hard": mp_mmse_hard,
+        "mp_zf_soft": mp_zf_soft,
+        "mp_zf_csi": mp_zf_csi,
+        "total_bits_mp": total_bits_mp,
+    }
+
+
 def main() -> None:
     fig_dir = ROOT / "docs" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
@@ -1624,6 +1985,8 @@ def main() -> None:
     s_ltf = make_ltf_timing_figure(fig_dir / "fig6_ltf_timing_acquisition.png")
     s_fine = make_fine_cfo_figure(fig_dir / "fig7_fine_cfo_verification.png")
     s_cp = make_cp_symbol_timing_figure(fig_dir / "fig8_cp_symbol_timing.png")
+    s_eq = make_equalizer_verification_figure(fig_dir / "fig8_channel_est_and_equalization.png")
+    s_dec = make_decoder_verification_figure(fig_dir / "fig9_decoder_viterbi_verification.png")
 
     print("Generated figures in", fig_dir)
     print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
@@ -1669,6 +2032,20 @@ def main() -> None:
         print(f"num_sym={n:2d} | RMSE_5dB_norm={r5:.2f} | RMSE_10dB_norm={r10n:.2f} | RMSE_10dB_mag={r10m:.2f}")
     print(f"Delay-spread EVM%: D=4 valid[4..16] max={s_cp['max_evm_d4_valid_pct']:.4f}%, off=0 -> {s_cp['evm_d4_off0_pct']:.2f}%, off=18 -> {s_cp['evm_d4_off18_pct']:.2f}% | D=20 min={s_cp['min_evm_d20_pct']:.2f}%")
     print(f"25x Burst err: mag={s_cp['burst_mag_err']:+d}, norm={s_cp['burst_norm_err']:+d}")
+    print("\n--- Task 6: Equalizer Verification ---")
+    print(
+        f"LTF MSE @10dB: 1-sym={s_eq['mse_1sym_10db']:.5f}, 2-sym={s_eq['mse_2sym_10db']:.5f} "
+        f"(ratio={s_eq['mse_2sym_10db']/s_eq['mse_1sym_10db']:.3f}) | "
+        f"Null MSE @10dB: ZF={s_eq['zf_mse_10db']:.4f}, MMSE={s_eq['mmse_mse_10db']:.4f} | "
+        f"@15dB: ZF={s_eq['zf_mse_15db']:.4f}, MMSE={s_eq['mmse_mse_15db']:.4f} | "
+        f"Pilot track MSE: {s_eq['mse_before_track']:.4f} -> {s_eq['mse_after_track']:.4f}"
+    )
+    print("\n--- Task 7: Decoder Verification ---")
+    print("AWGN 6 Mbps Hard/Soft @-2,0,2 dB:", [(round(s_dec["b6_h"][i], 5), round(s_dec["b6_s"][i], 5)) for i in (0, 1, 2)])
+    print("AWGN 18 Mbps Hard/Soft @2,4,6 dB:", [(round(s_dec["b18_h"][i], 5), round(s_dec["b18_s"][i], 5)) for i in (2, 3, 4)])
+    print("AWGN 54 Mbps Hard/Soft @10,12,14 dB:", [(round(s_dec["b54_h"][i], 5), round(s_dec["b54_s"][i], 5)) for i in (6, 7, 8)])
+    for i, s_val in enumerate(s_dec["snrs_mp"]):
+        print(f"Null 24 Mbps SNR={s_val:4.1f} dB | ZF-Hard={s_dec['mp_zf_hard'][i]:.5f} | MMSE-Hard={s_dec['mp_mmse_hard'][i]:.5f} | ZF-Soft={s_dec['mp_zf_soft'][i]:.5f} | ZF-CSI-Soft={s_dec['mp_zf_csi'][i]:.5f}")
 
 
 if __name__ == "__main__":
