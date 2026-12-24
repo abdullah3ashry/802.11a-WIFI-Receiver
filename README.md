@@ -72,8 +72,8 @@ flowchart LR
 |---|---|---|---|
 | **M1 — Packet Generator & Channel** | `constants.py`, `preamble.py`, `channel.py`, `coding.py`, `tx.py` | IEEE 802.11a Annex G Tables G.3 (STF), G.6 (LTF), G.7–G.24 (Frame) | **Complete** (`20/20` passing: `preamble` 3/3, `channel` 8/8, `coding` 5/5, `tx` 4/4) |
 | **M2 — Sync Front-End** | STF packet detection, Coarse CFO ($\pm 625\text{ kHz}$), optional AGC | False-alarm / missed-detection tests, CFO wrap-around & AWGN accuracy | **Complete** (`9/9` sync tests; `29/29` suite passing; optional AGC deferred until post-project) |
-| **M3 — Fine Sync & Timing** | LTF cross-correlation timing, Fine CFO ($\pm 156.25\text{ kHz}$), CP symbol timing | Sample-accurate boundary detection & multipath FFT window analysis | Planned |
-| **M4 — Channel Est. & Decoding** | LTF $\widehat{H}[k]$, ZF/MMSE equalization, pilot tracking, Viterbi & descrambler | Multipath constellation recovery & error-free bit decoding | Planned |
+| **M3 — Fine Sync & Timing** | LTF cross-correlation timing, Fine CFO ($\pm 156.25\text{ kHz}$), CP symbol timing | Sample-accurate boundary detection & multipath FFT window analysis | In Progress *(parallel teammate)* |
+| **M4 — Channel Est. & Decoding** | LTF $\widehat{H}[k]$, ZF/MMSE equalization, pilot tracking, Viterbi & descrambler | Multipath constellation recovery & error-free bit decoding across all 8 rates | **Complete** (`10/10` M4 tests; `39/39` suite passing) |
 | **M5 — System Integration (Phase II)** | End-to-end 9-stage chain & 7 system-level impairment tests | BER vs. SNR curves + 95% confidence upper bounds | Planned |
 | **M6 — Fixed-Point (`Qm.n`) (Phase III)** | Quantized datapath, correlators, phase est., and NCO | Fixed- vs. floating-point BER & resource/precision trade-offs | Planned |
 | **M7 — Decision Matrix & Final Report** | Weighted Engineering Decision Matrix & final report polish | Formal CIE 478 report submission | Planned |
@@ -90,17 +90,21 @@ flowchart LR
 │   ├── channel.py            # Baseband channel impairments (+ apply_gain, phase_rad, Phase 2 generate_rayleigh_taps)
 │   ├── coding.py             # SIGNAL header, scrambler, DATA framing, K=7 conv. encoder & two-step interleaver
 │   ├── tx.py                 # Constellation mapper, pilot insertion, IFFT/CP & full PPDU packet generator
-│   └── sync.py               # STF packet detection (Task 1) & coarse CFO est./NCO comp. (Task 2)
+│   ├── sync.py               # STF packet detection (Task 1) & coarse CFO est./NCO comp. (Task 2)
+│   ├── equalizer.py          # CP/FFT, LTF channel & noise est., ZF/MMSE equalizers & pilot tracking (Task 6)
+│   └── decoder.py            # Soft/hard demapping, deinterleaver, depuncturing, K=7 Viterbi & descrambler (Task 7)
 ├── tests/
 │   ├── test_preamble.py      # Unit tests verified against IEEE 802.11a-1999 Annex G (Tables G.3 & G.6)
 │   ├── test_channel.py       # Unit tests for timing, gain, CFO (+ phase), multipath, AWGN, validation & Rayleigh PDP
 │   ├── test_coding.py        # Unit tests vs. Annex G Tables G.7-G.9 & G.15-G.21
 │   ├── test_tx.py            # Unit tests vs. Tables 81-85 & Annex G Tables G.10-G.12, G.22-G.24 (all 8 rates)
-│   └── test_sync.py          # Unit tests for STF detection, L/gamma/K sweeps, coarse CFO & NCO compensation
+│   ├── test_sync.py          # Unit tests for STF detection, L/gamma/K sweeps, coarse CFO & NCO compensation
+│   ├── test_equalizer.py     # Unit tests for CP/FFT, LTF channel est., ZF vs. MMSE & pilot phase tracking
+│   └── test_decoder.py       # Unit tests for demapper, deinterleaver, Viterbi, SIGNAL parser & PSDU recovery
 ├── scripts/
 │   └── generate_figures.py   # Renders report verification plots into docs/figures/
 ├── docs/
-│   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig5a)
+│   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig5a, fig8-fig9)
 │   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
 │   └── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
 ├── PROGRESS.md               # Granular session state, checklist, and next implementation steps

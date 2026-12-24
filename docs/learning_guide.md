@@ -397,3 +397,67 @@ If the true CFO is **$+700\text{ kHz}$**, the 16-sample phase advance is $+2\pi 
 #### How `compensate_cfo()` Unwinds the Spin
 Every received sample $r[n]$ was spun forward by $e^{+j 2\pi \Delta f n / f_s}$, so `compensate_cfo()` multiplies by the exact conjugate phasor $e^{-j(2\pi \widehat{\Delta f} n / f_s + \phi_0)}$ across the entire stream—flattening the phase drift back to $0$ before LTF timing (Task 3) and LTF fine CFO (Task 4) run.
 - **Verification (`tests/test_sync.py`):** All **9/9** sync tests (`test_coarse_cfo_noiseless_sign_magnitude_and_near_boundary`, `test_coarse_cfo_wrap_around_outside_unambiguous_range`, `test_compensate_cfo_reduces_residual_and_validates_inputs`, and `test_coarse_cfo_awgn_accuracy_and_averaging_gain`) — **PASSED (`25/25` full suite)**.
+
+---
+
+## 3. Milestone 3 — Precision Timing & Residual CFO *(Parallel Teammate Branch)*
+
+*(Reserved for Task 3 LTF Packet Timing Acquisition, Task 4 Fine CFO Estimation/Compensation, and Task 5 CP-Based Symbol Timing.)*
+
+---
+
+## 4. Milestone 4 — Channel Estimation, Equalization & Data Recovery
+
+### 4.1 Task 6: Channel Estimation, Equalization & Pilot Phase Tracking (`src/ofdm/equalizer.py`)
+
+#### Why Multipath Turns Into One Complex Number Per Subcarrier (`remove_cp_and_fft`)
+When a wireless signal bounces off walls, it arrives as a short FIR echo filter $h[0], h[1], \dots, h[L_h - 1]$. Because each 80-sample OFDM symbol starts with a 16-sample Cyclic Prefix (copied from the last 16 samples of the 64-sample body), as long as the echoes settle within the CP ($L_h - 1 \le N_{\text{CP}}$):
+1. All echoes from the **previous** symbol land inside the discarded CP (zero Inter-Symbol Interference).
+2. Inside the 64-sample FFT window `[cp_offset : cp_offset + 64]`, linear convolution with $h[n]$ behaves identically to **circular convolution**, which in the frequency domain is simple element-wise multiplication:
+   $$Y[k] = H[k] X[k] + W[k]$$
+3. **Why `cp_offset` is configurable (`0..16`):** If our symbol timing lands slightly early inside the CP (`cp_offset = 12`, i.e., `shift = 4` samples early), every subcarrier picks up a linear phase slope $e^{-j 2\pi k \cdot 4 / 64}$. As long as **both** the LTF (`T1`, `T2`) and the `SIGNAL`/`DATA` symbols use the **same** early shift inside their guard intervals ($\text{GI}_2$ and $\text{CP}$), `estimate_channel_ltf()` automatically absorbs that phase ramp into $\widehat{H}[k]$, and the equalizer cancels it for free!
+
+#### Two-for-One LTF Estimation (`estimate_channel_ltf`)
+In IEEE 802.11a, the Long Training Field sends **two identical** 64-sample symbols $T_1$ and $T_2$ back-to-back after $\text{GI}_2$, whose frequency-domain constellation $L[k] \in \{-1, +1\}$ on the 52 active subcarriers ($k \in [-26, -1] \cup [1, 26]$, excluding DC $k = 0$) is known to every receiver:
+1. **Average for 3 dB cleaner $\widehat{H}[k]$:**
+   $$\widehat{H}[k] = \frac{\frac{1}{2}\big(Y_1[k] + Y_2[k]\big)}{L[k]} = H[k] + \frac{W_1[k] + W_2[k]}{2 L[k]}$$
+   Because independent noise $W_1, W_2$ adds in variance while the signal adds coherently, averaging halves the channel-estimation noise variance (**3 dB gain**).
+2. **Subtract for a free noise-variance estimate $\widehat{\sigma}_n^2$:**
+   $$Y_1[k] - Y_2[k] = \big(H[k] L[k] + W_1[k]\big) - \big(H[k] L[k] + W_2[k]\big) = W_1[k] - W_2[k]$$
+   The unknown channel $H[k]$ cancels out completely! Since $\text{Var}(W_1 - W_2) = 2\sigma_W^2$, we get $\widehat{\sigma}_n^2 = \frac{1}{2 \cdot 52} \sum_{k \in \mathcal{A}} |Y_1[k] - Y_2[k]|^2$ directly for MMSE equalization.
+
+#### Zero-Forcing vs. MMSE Equalization (`equalize_zf` & `equalize_mmse`)
+- **Zero-Forcing (`equalize_zf`):** $\widehat{X}_{\text{ZF}}[k] = Y[k] / \widehat{H}[k]$.
+  - Completely inverts channel amplitude & phase (exact in zero noise!).
+  - *Danger at spectral nulls:* If two echoes nearly cancel at subcarrier $k$ (e.g., $h = [1, -0.95]$ makes $|H[0]| = 0.05$), dividing by $0.05$ amplifies the noise $W[k]$ by **$20\times$ in amplitude ($400\times$ in power!)**.
+- **MMSE (`equalize_mmse`):**
+  $$\widehat{X}_{\text{MMSE}}[k] = \frac{\widehat{H}^*[k]}{|\widehat{H}[k]|^2 + \widehat{\sigma}_n^2 / \sigma_s^2} \, Y[k]$$
+  - Adding the regularization floor $\widehat{\sigma}_n^2 / \sigma_s^2$ caps the gain when $|\widehat{H}[k]|$ is small—trading a tiny amplitude bias on faded bins for dramatic noise suppression (and reducing cleanly to ZF when $\widehat{\sigma}_n^2 = 0$).
+
+#### Common Phase Error (CPE) Tracking (`track_pilot_phase`)
+Even a tiny $1\text{ kHz}$ residual CFO rotates every subcarrier in symbol $m$ by a growing common angle $\phi_m = 2\pi \Delta f_{\text{res}} m T_{\text{SYM}}$. Because `SIGNAL` (`m = 0`) and every `DATA` symbol (`m = 1, 2, ...`) carry 4 known BPSK pilots at $k \in \{-21, -7, +7, +21\}$ (`PILOT_POLARITY_SEQ[m % 127] * [1, 1, 1, -1]`):
+- Correlating $\sum_{i=0}^{3} w_i \, \widehat{X}_{\text{pilot}}[i]\, P_m^*[i]$ cancels the $\pm 1$ pilot signs and coherently sums all 4 pilots (+6 dB SNR).
+- Passing MRC weights $w_i = |\widehat{H}[k_{p,i}]|^2$ ensures a deeply faded pilot cannot inject amplified ZF noise into the phase estimate, and multiplying all 48 data symbols by $e^{-j\widehat{\phi}_m}$ locks the constellation upright across long packets.
+
+---
+
+### 4.2 Task 7: Data Recovery (`src/ofdm/decoder.py`)
+
+#### Soft Max-Log Demapping & CSI Weighting (`demap_symbols_soft` & `demap_symbols_hard`)
+- Hard demapping throws away confidence: a noisy BPSK point at `+0.01` looks just as "sure" as `+1.00`.
+- Because IEEE 802.11a Gray-codes QAM independently on the real (I) and imaginary (Q) axes (`tx.py` Tables 82–85), `demap_symbols_soft()` unscales by $K_{\text{MOD}}$ and computes the 1D max-log LLR per bit:
+  $$\Lambda_b = \frac{1}{4}\left(\min_{s \in S_0}(v - s)^2 - \min_{s \in S_1}(v - s)^2\right)$$
+  where **positive** favors bit `1` and **negative** favors bit `0`.
+- Scaling each symbol's metrics by `csi_weights` $= |\widehat{H}[k]|^2$ turns ZF Euclidean distance into the exact Maximum-Likelihood channel metric: $|\widehat{H}[k]|^2 |\widehat{X}_{\text{ZF}}[k] - s|^2 = |Y[k] - \widehat{H}[k] s|^2$ — automatically telling Viterbi *"trust strong subcarriers, treat spectral-null subcarriers like near-erasures!"*
+
+#### Two-Step Block Deinterleaver (`deinterleave`)
+Reverses `interleave()` (`src/ofdm/coding.py`) in exact reverse order ($P_2^{-1}$ then $P_1^{-1}$ per $N_{\text{CBPS}}$ symbol) using Equations (18)–(19) of Clause 17.3.5.6. Because it copies elements without modifying values (`np.empty_like`), it preserves both `uint8` hard bits and `float64` soft LLRs.
+
+#### Depuncturing & $K=7$ Viterbi Decoder (`depuncture` & `viterbi_decode`)
+- **Depuncturing (`depuncture`):** Re-inserts neutral `0.0` erasures at the exact positions omitted by TX puncturing (`B1` for rate $2/3$; `B1, A2` for rate $3/4$). In hard mode (`soft=False`), binary `{0, 1}` is converted to bipolar `{-1.0, +1.0}` so `0.0` remains strictly equidistant between `0` and `1`.
+- **Vectorized 64-State ACS (`viterbi_decode`):** Precomputes the $K=7$ (`g0 = 133_8`, `g1 = 171_8`) trellis once (`_PREV_STATE` `(64, 2)` and `_BRANCH_OUT` `(64, 2, 2)`), maximizes correlation $r_a c_a + r_b c_b$ (where `0.0` erasures add `0.0`), and traces back `state >> 5` using `terminated=True` for `SIGNAL` (ends on 6 zero tail bits $\rightarrow$ state 0) and `terminated=False` for `DATA` (scrambled `PAD` bits follow the tail bits).
+
+#### `SIGNAL` Validation & Blind Scrambler Seed Recovery (`parse_signal_bits` & `recover_psdu`)
+- **`parse_signal_bits()`** extracts `rate_mbps`, `length_bytes`, and an `is_valid` flag verifying valid `RATE` code, reserved bit `0`, `1 <= length <= 4095`, even parity (bit 17), and 6 zero `SIGNAL TAIL` bits.
+- **`recover_psdu()`** exploits the 16 all-zero `SERVICE` bits: the first 7 scrambled bits equal the LFSR state after 7 shifts, so rewinding $S(x) = x^7 + x^4 + 1$ backward 7 steps (`reg = [reg[6] ^ reg[2]] + reg[:6]`) recovers the exact 7-bit `scrambler_seed` (`1..127`) automatically without hardcoding, calls `scramble()` to descramble, and repacks the `length_bytes` PSDU octets LSB-first.
+
