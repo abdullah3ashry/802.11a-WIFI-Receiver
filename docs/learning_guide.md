@@ -397,3 +397,20 @@ If the true CFO is **$+700\text{ kHz}$**, the 16-sample phase advance is $+2\pi 
 #### How `compensate_cfo()` Unwinds the Spin
 Every received sample $r[n]$ was spun forward by $e^{+j 2\pi \Delta f n / f_s}$, so `compensate_cfo()` multiplies by the exact conjugate phasor $e^{-j(2\pi \widehat{\Delta f} n / f_s + \phi_0)}$ across the entire stream—flattening the phase drift back to $0$ before LTF timing (Task 3) and LTF fine CFO (Task 4) run.
 - **Verification (`tests/test_sync.py`):** All **9/9** sync tests (`test_coarse_cfo_noiseless_sign_magnitude_and_near_boundary`, `test_coarse_cfo_wrap_around_outside_unambiguous_range`, `test_compensate_cfo_reduces_residual_and_validates_inputs`, and `test_coarse_cfo_awgn_accuracy_and_averaging_gain`) — **PASSED (`25/25` full suite)**.
+
+---
+
+## Chapter 3: Milestone 3 — Precision Timing & Residual CFO
+
+Milestone 2 gave us a **coarse** time trigger (`start_idx`, $\pm 15\text{–}50$ samples jitter) and a **coarse** frequency correction ($\sim 5\text{ kHz}$ residual CFO). Milestone 3 turns those into **1-sample timing precision**, **sub-kHz frequency lock**, and **ISI-free FFT window placement**.
+
+### 3.1 `ltf_cross_correlation` & `acquire_ltf_timing` (Task 3)
+- **Why Coarse CFO Must Run First:** Over 64 samples, a $250\text{ kHz}$ offset rotates phase by $2\pi \cdot 250\text{k} \cdot 64 / 20\text{M} = 1.6\pi\text{ rad}$, causing destructive cancellation across the matched-filter sum ($M_{\text{LTF}}[T_1] < 0.2$).
+- **Normalized Matched Filter (`ltf_cross_correlation`):** Slides the clean 64-sample reference `t_ltf_64` (`generate_ltf()[1]`, Clause 17.3.3 Eqs. 8–9) across `r_c`:
+  $$C(d) = \sum_{n=0}^{63} r_c[d + n]\, t_{\text{ltf}}^*[n], \qquad M_{\text{LTF}}(d) = \frac{|C(d)|^2}{E(d)\,E_{\text{ref}}} \in [0, 1]$$
+  Dividing by $E(d)\,E_{\text{ref}}$ keeps the metric bounded in `[0, 1]` and immune to amplitude scaling or high-energy bursts (where unnormalized `dual_raw` fails at `-341` samples).
+- **Why Dual-Peak `[d] + [d+64]` (`dual_normalized`):** Because `LTF = [GI2 | T1 | T2]` has two identical symbols 64 samples apart, looking at a single peak confuses `T2` for `T1` (`+64` error) ~47–51% of the time under AWGN. Summing $M_{\text{LTF}}[d] + M_{\text{LTF}}[d + 64]$ locks onto `T1` 100% of the time and verifies `T2 = T1 + 64`.
+- **Why `first_peak(ratio=0.4, lookback=16)` Beats `argmax` in Rayleigh NLOS:**
+  - `generate_rayleigh_taps()` is **NLOS** (zero-mean Gaussian taps), so Tap 1 beats Tap 0 in ~31% of $50\text{ ns}$ draws, pulling `argmax` late by `+1..+4` samples.
+  - Looking back at most `N_CP = 16` samples before the peak (strictly inside the CP so we never hit the `-64` `GI2` sidelobe of `~0.286`!), picking the first index $\ge 0.4 \times \text{peak}$ boosts exact $T_1$ rate on $50\text{ ns}$ Rayleigh from `67.0%` to `83.8%` (`MAE` `0.43 -> 0.18`) with `0.0%` early triggers.
+- **Verification (`tests/test_sync.py`):** **5/5** new Task 3 tests (`14/14` sync tests; **`34/34`** full suite) — **PASSED**. *(See also [docs/task3_ltf_timing_notes.md](task3_ltf_timing_notes.md) for full equations, references, and experimental tables.)*

@@ -22,7 +22,14 @@ from matplotlib.gridspec import GridSpec
 from matplotlib.ticker import FixedFormatter, FixedLocator
 import numpy as np
 
-from ofdm.channel import apply_awgn, apply_cfo, apply_timing_offset
+from ofdm.channel import (
+    apply_awgn,
+    apply_cfo,
+    apply_gain,
+    apply_multipath,
+    apply_timing_offset,
+    generate_rayleigh_taps,
+)
 from ofdm.constants import (
     DATA_SUBCARRIERS,
     FS,
@@ -34,9 +41,11 @@ from ofdm.constants import (
 )
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
 from ofdm.sync import (
+    acquire_ltf_timing,
     compensate_cfo,
     detect_packet,
     estimate_coarse_cfo,
+    ltf_cross_correlation,
     stf_autocorrelation,
 )
 from ofdm.tx import generate_packet, map_bits_to_symbols
@@ -1101,6 +1110,175 @@ def make_coarse_cfo_awgn_sweep_figure(out_path: Path) -> dict:
     }
 
 
+def make_ltf_timing_figure(out_path: Path) -> dict:
+    """Render Task 3 LTF packet timing acquisition verification & decision comparison."""
+    rng = np.random.default_rng(2026)
+    packet = generate_packet(b"CIE478-TASK3-FIG6", rate_mbps=6)
+    p_sig = float(np.mean(np.abs(packet) ** 2))
+    d0 = 150
+    t1_true = d0 + 160 + N_GI2
+    t2_true = t1_true + N_LTF_SYM
+    clean = apply_timing_offset(packet, leading_zeros=d0, trailing_zeros=100)
+
+    # Panel A: Normalized cross-correlation M_LTF(d) and dual score (10 dB AWGN + noiseless)
+    rx_10 = apply_awgn(clean, snr_db=10.0, rng=rng, signal_power=p_sig)
+    _, m_clean = ltf_cross_correlation(clean)
+    _, m_10 = ltf_cross_correlation(rx_10)
+    dual_10 = m_10[:-N_LTF_SYM] + m_10[N_LTF_SYM:]
+    t1_hat, t2_hat, _ = acquire_ltf_timing(rx_10)
+
+    # Panel B: Pre-packet 5x interference burst (dual_raw vs dual_normalized)
+    burst_sig = clean.copy()
+    burst_sig[10:150] = apply_gain(packet[:140], 5.0)
+    corr_b, m_b = ltf_cross_correlation(burst_sig)
+    raw_dual = np.abs(corr_b[:-N_LTF_SYM]) + np.abs(corr_b[N_LTF_SYM:])
+    norm_dual = m_b[:-N_LTF_SYM] + m_b[N_LTF_SYM:]
+    t1_raw, _, _ = acquire_ltf_timing(burst_sig, method="dual_raw")
+    t1_norm, _, _ = acquire_ltf_timing(burst_sig, method="dual_normalized")
+
+    # Panel C: Single vs Dual normalized (200 trials @ 20, 10, 5 dB)
+    snrs_cmp = (20.0, 10.0, 5.0)
+    single_t1_pct = []
+    single_t2_pct = []
+    dual_t1_pct = []
+    for snr_db in snrs_cmp:
+        s1 = s2 = d1 = 0
+        for _ in range(200):
+            rx = apply_awgn(clean, snr_db=snr_db, rng=rng, signal_power=p_sig)
+            ts, _, _ = acquire_ltf_timing(rx, method="single_normalized")
+            if ts == t1_true:
+                s1 += 1
+            elif ts == t2_true:
+                s2 += 1
+            td, _, _ = acquire_ltf_timing(rx, method="dual_normalized")
+            if td == t1_true:
+                d1 += 1
+        single_t1_pct.append(100.0 * s1 / 200.0)
+        single_t2_pct.append(100.0 * s2 / 200.0)
+        dual_t1_pct.append(100.0 * d1 / 200.0)
+
+    # Panel D: argmax vs first_peak(0.4) across Det_LOS, Det_NLOS, and Rayleigh 50 ns (500 draws @ 10 dB)
+    taps_los = np.array([0.85, 0.45 * np.exp(0.5j), 0.25 * np.exp(-1.1j)])
+    taps_los /= np.linalg.norm(taps_los)
+    taps_nlos = np.array([0.55, 0.80 * np.exp(0.7j), 0.25 * np.exp(-0.4j)])
+    taps_nlos /= np.linalg.norm(taps_nlos)
+
+    def _eval_det(taps):
+        y = apply_timing_offset(apply_multipath(packet, taps), leading_zeros=d0, trailing_zeros=80)
+        ea, ef = [], []
+        for _ in range(200):
+            rx = apply_awgn(y, snr_db=10.0, rng=rng, signal_power=p_sig)
+            ta, _, _ = acquire_ltf_timing(rx, peak_rule="argmax")
+            tf, _, _ = acquire_ltf_timing(rx, peak_rule="first_peak", first_peak_ratio=0.4)
+            ea.append(ta - t1_true)
+            ef.append(tf - t1_true)
+        ea, ef = np.array(ea), np.array(ef)
+        return float(np.mean(ea == 0) * 100), float(np.mean(ef == 0) * 100), float(np.mean(np.abs(ea))), float(np.mean(np.abs(ef)))
+
+    los_a, los_f, _, _ = _eval_det(taps_los)
+    nlos_a, nlos_f, _, _ = _eval_det(taps_nlos)
+
+    ea_r, ef_r = [], []
+    for _ in range(500):
+        taps = generate_rayleigh_taps(5, rms_delay_ns=50.0, fs=FS, rng=rng)
+        y = apply_multipath(packet, taps)
+        pw = float(np.mean(np.abs(y) ** 2))
+        rx = apply_awgn(apply_timing_offset(y, leading_zeros=d0, trailing_zeros=80), snr_db=10.0, rng=rng, signal_power=pw)
+        ta, _, _ = acquire_ltf_timing(rx, peak_rule="argmax")
+        tf, _, _ = acquire_ltf_timing(rx, peak_rule="first_peak", first_peak_ratio=0.4)
+        ea_r.append(ta - t1_true)
+        ef_r.append(tf - t1_true)
+    ea_r, ef_r = np.array(ea_r), np.array(ef_r)
+    ray_a = float(np.mean(ea_r == 0) * 100)
+    ray_f = float(np.mean(ef_r == 0) * 100)
+    ray_mae_a = float(np.mean(np.abs(ea_r)))
+    ray_mae_f = float(np.mean(np.abs(ef_r)))
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.2, 8.2))
+    ax_a, ax_b, ax_c, ax_d = axes.flat
+
+    # Panel A
+    d_idx = np.arange(len(m_clean))
+    ax_a.plot(d_idx, m_clean, color="#9aa0a6", linewidth=1.1, label=r"$M_{\mathrm{LTF}}(d)$ (noiseless)")
+    ax_a.plot(d_idx, m_10, color="#1f77b4", linewidth=1.2, alpha=0.85, label=r"$M_{\mathrm{LTF}}(d)$ @ 10 dB")
+    ax_a.plot(np.arange(len(dual_10)), 0.5 * dual_10, color="#d62728", linewidth=1.3, linestyle="--", label=r"$\frac{1}{2}(M_{\mathrm{LTF}}[d]+M_{\mathrm{LTF}}[d+64])$")
+    ax_a.axvline(t1_hat, color="#2ca02c", linestyle=":", linewidth=1.4, label=f"Est T1={t1_hat}, T2={t2_hat}")
+    ax_a.axvline(t2_hat, color="#2ca02c", linestyle=":", linewidth=1.4)
+    ax_a.annotate("GI2 sidelobe\n(~0.29)", xy=(t1_true - 64, m_clean[t1_true - 64]), xytext=(t1_true - 135, 0.52),
+                  arrowprops=dict(arrowstyle="->", lw=0.9), fontsize=8)
+    ax_a.set_title("LTF Cross-Correlation Peaks at T1 and T2 = T1 + 64")
+    ax_a.set_xlabel("Sample Index d")
+    ax_a.set_ylabel("Normalized Metric")
+    ax_a.set_xlim(150, t2_true + 110)
+    ax_a.set_ylim(-0.04, 1.12)
+    ax_a.grid(True, alpha=0.25)
+    ax_a.legend(loc="upper left", fontsize=7.8)
+
+    # Panel B
+    x_b = np.arange(len(norm_dual))
+    ax_b.plot(x_b, raw_dual / np.max(raw_dual), color="#ff7f0e", linewidth=1.2, label=f"Normalized |C|+|C+64| (dual_raw err={t1_raw - t1_true:+d})")
+    ax_b.plot(x_b, norm_dual / 2.0, color="#1f77b4", linewidth=1.3, label=f"dual_normalized / 2 (err={t1_norm - t1_true:+d})")
+    ax_b.axvspan(10, 150, color="#ff7f0e", alpha=0.14, label="5x Interference Burst [10:150]")
+    ax_b.axvline(t1_true, color="#2ca02c", linestyle="--", linewidth=1.3, label=f"True T1={t1_true}")
+    ax_b.set_title("Energy Normalization vs. Raw Matched Filter (5x Burst)")
+    ax_b.set_xlabel("Candidate Index d")
+    ax_b.set_ylabel("Relative Score (0..1)")
+    ax_b.set_ylim(-0.04, 1.12)
+    ax_b.grid(True, alpha=0.25)
+    ax_b.legend(loc="upper right", fontsize=7.6)
+
+    # Panel C
+    x_c = np.arange(len(snrs_cmp))
+    w = 0.28
+    ax_c.bar(x_c - w, single_t1_pct, width=w, color="#ff7f0e", label="single_norm: Exact T1 (%)")
+    ax_c.bar(x_c, single_t2_pct, width=w, color="#d62728", label="single_norm: T2 Confusion +64 (%)")
+    ax_c.bar(x_c + w, dual_t1_pct, width=w, color="#1f77b4", label="dual_norm: Exact T1 (%)")
+    ax_c.set_title("Single-Peak vs. Dual-Peak Identification (200 AWGN Trials)")
+    ax_c.set_xticks(x_c)
+    ax_c.set_xticklabels([f"{int(s)} dB" for s in snrs_cmp])
+    ax_c.set_ylabel("Percentage of Trials (%)")
+    ax_c.set_ylim(0, 114)
+    ax_c.grid(True, axis="y", alpha=0.25)
+    ax_c.legend(loc="upper right", fontsize=7.8)
+
+    # Panel D
+    labels_d = ["Det. LOS\n[0.85, 0.45j, 0.25]", "Det. NLOS\n[0.55, 0.80, 0.25]", "Rayleigh 50 ns\n(500 draws, 10 dB)"]
+    x_d = np.arange(len(labels_d))
+    wd = 0.34
+    bars_a = ax_d.bar(x_d - wd / 2, [los_a, nlos_a, ray_a], width=wd, color="#7f7f7f", label="argmax (Strongest Path)")
+    bars_f = ax_d.bar(x_d + wd / 2, [los_f, nlos_f, ray_f], width=wd, color="#2ca02c", label="first_peak (ratio=0.4, lookback=16)")
+    for b in list(bars_a) + list(bars_f):
+        h = b.get_height()
+        ax_d.text(b.get_x() + b.get_width() / 2, h + 1.8, f"{h:.1f}%", ha="center", va="bottom", fontsize=8)
+    ax_d.set_title("Multipath Peak Rule: argmax vs. first_peak (10 dB AWGN)")
+    ax_d.set_xticks(x_d)
+    ax_d.set_xticklabels(labels_d, fontsize=8.5)
+    ax_d.set_ylabel("Exact T1 Timing Rate (%)")
+    ax_d.set_ylim(0, 114)
+    ax_d.grid(True, axis="y", alpha=0.25)
+    ax_d.legend(loc="upper right", fontsize=7.8)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "single_t1_pct": single_t1_pct,
+        "single_t2_pct": single_t2_pct,
+        "dual_t1_pct": dual_t1_pct,
+        "los_a": los_a,
+        "los_f": los_f,
+        "nlos_a": nlos_a,
+        "nlos_f": nlos_f,
+        "ray_a": ray_a,
+        "ray_f": ray_f,
+        "ray_mae_a": ray_mae_a,
+        "ray_mae_f": ray_mae_f,
+        "t1_raw_err": t1_raw - t1_true,
+        "t1_norm_err": t1_norm - t1_true,
+    }
+
+
 def main() -> None:
     fig_dir = ROOT / "docs" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
@@ -1121,6 +1299,7 @@ def main() -> None:
     s_plt = make_min_plateau_sweep_figure(fig_dir / "fig4c_sweep_min_plateau.png", sweep_data)
     s_cfo = make_coarse_cfo_verification_figure(fig_dir / "fig5_coarse_cfo_verification.png")
     s_cfo_awgn = make_coarse_cfo_awgn_sweep_figure(fig_dir / "fig5a_coarse_cfo_awgn_sweep.png")
+    s_ltf = make_ltf_timing_figure(fig_dir / "fig6_ltf_timing_acquisition.png")
 
     print("Generated figures in", fig_dir)
     print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
@@ -1145,6 +1324,14 @@ def main() -> None:
             f"avg64={s_cfo_awgn['rmse_by_avg'][64][idx]:5.2f} kHz"
         )
     print("Trade-off RMSE @2/6/10 dB:", {s: {k: round(v, 2) for k, v in d.items()} for s, d in s_cfo_awgn["trade_summary"].items()})
+    print("\n--- Task 3: LTF Timing Acquisition ---")
+    print("Single vs Dual T1% (20/10/5 dB):", s_ltf["single_t1_pct"], "T2_conf%:", s_ltf["single_t2_pct"], "Dual%:", s_ltf["dual_t1_pct"])
+    print(f"5x Burst err: raw={s_ltf['t1_raw_err']:+d}, norm={s_ltf['t1_norm_err']:+d}")
+    print(
+        f"Multipath exact%: LOS=({s_ltf['los_a']:.1f}/{s_ltf['los_f']:.1f}), "
+        f"NLOS=({s_ltf['nlos_a']:.1f}/{s_ltf['nlos_f']:.1f}), "
+        f"Rayleigh50ns=({s_ltf['ray_a']:.1f}% MAE={s_ltf['ray_mae_a']:.2f} vs {s_ltf['ray_f']:.1f}% MAE={s_ltf['ray_mae_f']:.2f})"
+    )
 
 
 if __name__ == "__main__":

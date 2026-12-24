@@ -5,7 +5,8 @@ Reference: CIE 478 Project Specification, Sections 4.1 (STF Packet Detection)
 """
 
 import numpy as np
-from ofdm.constants import FS, N_STF_PERIOD
+from ofdm.constants import FS, N_CP, N_LTF_SYM, N_STF_PERIOD
+from ofdm.preamble import generate_ltf
 
 
 def stf_autocorrelation(
@@ -252,3 +253,188 @@ def compensate_cfo(
     n = np.arange(len(sig), dtype=np.float64)
     phasor = np.exp(-1j * (2.0 * np.pi * cfo_hz * n / fs + initial_phase))
     return sig * phasor
+
+
+# ---------------------------------------------------------------------------
+# Milestone 3 — Task 3: LTF-Based Packet Timing Acquisition
+# ---------------------------------------------------------------------------
+def ltf_cross_correlation(
+    signal: np.ndarray,
+    ltf_ref: np.ndarray | None = None,
+    energy_eps: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Compute the LTF matched-filter cross-correlation C(d) and normalized metric M_LTF(d).
+
+    Equations (CIE 478 Section 4.3, reference length M = 64):
+        C(d)     = sum_{n=0}^{M-1} r[d + n] * conj(t_ltf[n])
+        E(d)     = sum_{n=0}^{M-1} |r[d + n]|^2
+        E_ref    = sum_{n=0}^{M-1} |t_ltf[n]|^2
+        M_LTF(d) = |C(d)|^2 / (E(d) * E_ref)  if E(d) > eps and E_ref > eps else 0
+
+    Parameters
+    ----------
+    signal : np.ndarray
+        1D complex baseband received sample stream (typically coarse-CFO compensated r_c[n]).
+    ltf_ref : np.ndarray | None, optional
+        1D complex reference time-domain LTF symbol (default: 64-sample t_ltf_64 from
+        `generate_ltf()`).
+    energy_eps : float, optional
+        Minimum energy floor on E(d) and E_ref to guard against zero/very low energy
+        (default: 1e-12).
+
+    Returns
+    -------
+    corr : np.ndarray (complex128)
+        Raw complex cross-correlation C(d) of length len(signal) - len(ltf_ref) + 1.
+    metric : np.ndarray (float64)
+        Energy-normalized correlation metric M_LTF(d) in [0.0, 1.0].
+    """
+    r = np.asarray(signal, dtype=np.complex128)
+    if r.ndim != 1:
+        raise ValueError("signal must be a 1D array.")
+
+    if ltf_ref is None:
+        _, ref = generate_ltf()
+    else:
+        ref = np.asarray(ltf_ref, dtype=np.complex128)
+
+    if ref.ndim != 1 or len(ref) == 0:
+        raise ValueError("ltf_ref must be a non-empty 1D array.")
+    if len(r) < len(ref):
+        raise ValueError(
+            f"signal length ({len(r)}) must be at least ltf_ref length ({len(ref)})."
+        )
+
+    corr = np.correlate(r, ref, mode="valid")
+    power = np.abs(r) ** 2
+    kernel = np.ones(len(ref), dtype=np.float64)
+    energy = np.convolve(power, kernel, mode="valid")
+    ref_energy = float(np.sum(np.abs(ref) ** 2))
+
+    metric = np.zeros(len(corr), dtype=np.float64)
+    if ref_energy > energy_eps:
+        valid = energy > energy_eps
+        metric[valid] = (np.abs(corr[valid]) ** 2) / (energy[valid] * ref_energy)
+        metric = np.clip(metric, 0.0, 1.0)
+
+    return corr, metric
+
+
+def acquire_ltf_timing(
+    signal: np.ndarray,
+    search_start: int = 0,
+    search_end: int | None = None,
+    ltf_ref: np.ndarray | None = None,
+    method: str = "dual_normalized",
+    peak_rule: str = "first_peak",
+    first_peak_ratio: float = 0.4,
+    first_peak_lookback: int = N_CP,
+    energy_eps: float = 1e-12,
+) -> tuple[int, int, np.ndarray]:
+    """
+    Acquire sample-accurate packet timing (T1 and T2 start indices) using LTF correlation.
+
+    Compares candidate timing positions inside `[search_start, search_end)` and locates
+    the first 64-sample LTF symbol `t1_idx` together with the second symbol `t2_idx = t1_idx + 64`.
+
+    Supported `method` options (for Engineering Decision Matrix evaluation):
+      - `"dual_normalized"` (default): maximizes `M_LTF[d] + M_LTF[d + 64]`. Scale-invariant
+        against amplitude/interference bursts and immune to confusing T2 for T1.
+      - `"dual_raw"`: maximizes `|C[d]| + |C[d + 64]|` (unnormalized matched filter).
+      - `"single_normalized"`: maximizes `M_LTF[d]` alone (can confuse T2 with T1 under AWGN).
+
+    Supported `peak_rule` options (multipath comparison):
+      - `"first_peak"` (default): after locating the strongest peak `peak_offset`, scans back up
+        to `first_peak_lookback` samples (bounded inside the CP to avoid the -64 GI2
+        sidelobe) and picks the earliest index whose score reaches
+        `first_peak_ratio * score[peak_offset]`.
+      - `"argmax"`: selects the global maximum (strongest multipath tap).
+
+    Parameters
+    ----------
+    signal : np.ndarray
+        1D complex baseband received sample stream (typically coarse-CFO compensated r_c[n]).
+    search_start : int, optional
+        Inclusive lower bound index for candidate `t1_idx` (default: 0).
+    search_end : int | None, optional
+        Exclusive upper bound index for candidate `t1_idx`. If None, searches up to
+        the largest valid index in `signal`.
+    ltf_ref : np.ndarray | None, optional
+        1D complex reference LTF symbol (default: 64-sample t_ltf_64 from `generate_ltf()`).
+    method : str, optional
+        Peak-selection method: `"dual_normalized"` (default), `"dual_raw"`, or
+        `"single_normalized"`.
+    peak_rule : str, optional
+        Peak-picking rule: `"first_peak"` (default) or `"argmax"`.
+    first_peak_ratio : float, optional
+        Fraction of peak score in (0, 1] used by `"first_peak"` (default: 0.4).
+    first_peak_lookback : int, optional
+        Maximum lookback samples before global peak for `"first_peak"` (default: N_CP = 16).
+    energy_eps : float, optional
+        Minimum energy floor passed to `ltf_cross_correlation` (default: 1e-12).
+
+    Returns
+    -------
+    t1_idx : int
+        Estimated starting sample index of the first 64-sample LTF symbol (T1).
+    t2_idx : int
+        Estimated starting sample index of the second 64-sample LTF symbol (T1 + 64).
+    metric : np.ndarray (float64)
+        Energy-normalized cross-correlation metric M_LTF(d) returned by `ltf_cross_correlation()`.
+    """
+    if isinstance(search_start, bool) or not isinstance(search_start, (int, np.integer)):
+        raise ValueError("search_start must be an integer.")
+    start = int(search_start)
+    if start < 0:
+        raise ValueError("search_start must be non-negative.")
+
+    if method not in ("dual_normalized", "dual_raw", "single_normalized"):
+        raise ValueError(
+            "method must be 'dual_normalized', 'dual_raw', or 'single_normalized'."
+        )
+    if peak_rule not in ("argmax", "first_peak"):
+        raise ValueError("peak_rule must be 'argmax' or 'first_peak'.")
+    if not (0.0 < first_peak_ratio <= 1.0):
+        raise ValueError("first_peak_ratio must be in (0, 1].")
+    if first_peak_lookback < 0:
+        raise ValueError("first_peak_lookback must be >= 0.")
+
+    corr, metric = ltf_cross_correlation(
+        signal, ltf_ref=ltf_ref, energy_eps=energy_eps
+    )
+    ref_len = N_LTF_SYM if ltf_ref is None else len(np.asarray(ltf_ref))
+    max_end = len(metric) if method == "single_normalized" else len(metric) - ref_len
+
+    if search_end is None:
+        end = max_end
+    else:
+        if isinstance(search_end, bool) or not isinstance(search_end, (int, np.integer)):
+            raise ValueError("search_end must be an integer or None.")
+        end = int(search_end)
+
+    if end <= start or end > max_end:
+        raise ValueError(
+            f"Invalid search window [{start}, {end}); must satisfy 0 <= start < end <= {max_end}."
+        )
+
+    if method == "dual_normalized":
+        score = metric[start:end] + metric[start + ref_len : end + ref_len]
+    elif method == "dual_raw":
+        mag = np.abs(corr)
+        score = mag[start:end] + mag[start + ref_len : end + ref_len]
+    else:
+        score = metric[start:end]
+
+    peak_offset = int(np.argmax(score))
+    if peak_rule == "first_peak":
+        win_start = max(0, peak_offset - int(first_peak_lookback))
+        thresh = float(first_peak_ratio) * float(score[peak_offset])
+        hits = np.flatnonzero(score[win_start : peak_offset + 1] >= thresh)
+        chosen_offset = win_start + int(hits[0]) if len(hits) > 0 else peak_offset
+    else:
+        chosen_offset = peak_offset
+
+    t1_idx = start + chosen_offset
+    t2_idx = t1_idx + ref_len
+    return t1_idx, t2_idx, metric

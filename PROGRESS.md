@@ -64,16 +64,17 @@
 | `src/ofdm/channel.py` | Done | `apply_timing_offset()`, `apply_gain()`, `apply_cfo(phase_rad=0.0)`, `apply_multipath()`, `apply_awgn()`, + Phase 2 helper `generate_rayleigh_taps()` complete & verified |
 | `src/ofdm/coding.py` | Done | `build_signal_bits()`, `scramble()`, `prepare_data_bits()`, `convolutional_encode()`, `interleave()` complete & verified |
 | `src/ofdm/tx.py` | Done | `map_bits_to_symbols()`, `modulate_ofdm_symbol()`, `generate_packet()` complete & verified |
-| `src/ofdm/sync.py` | Active | Tasks 1 & 2 (`stf_autocorrelation`, `detect_packet`, `estimate_coarse_cfo`, `compensate_cfo`) complete & verified |
+| `src/ofdm/sync.py` | Active | Tasks 1–3 (`stf_autocorrelation`, `detect_packet`, `estimate_coarse_cfo`, `compensate_cfo`, `ltf_cross_correlation`, `acquire_ltf_timing`) complete & verified |
 | `tests/test_preamble.py` | Done | Unit tests for STF and LTF (`3/3 passed` against Annex G Tables G.3 & G.6) |
 | `tests/test_channel.py` | Done | Unit tests for timing offset, gain, CFO (+ phase), multipath FIR, AWGN, edge cases & Phase 2 Rayleigh PDP (`8/8 passed`) |
 | `tests/test_coding.py` | Done | Unit tests vs. Annex G Tables G.7–G.9 & G.15–G.21 (`5/5 passed`) |
 | `tests/test_tx.py` | Done | Unit tests vs. Tables 81–85 & Annex G Tables G.10–G.12, G.22–G.24 across all 8 rates (`4/4 passed`) |
-| `tests/test_sync.py` | Active | Unit tests for STF detection & coarse CFO/NCO (`9/9 passed`) |
+| `tests/test_sync.py` | Active | Unit tests for STF detection, coarse CFO/NCO & LTF timing acquisition (`14/14 passed`) |
 | `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
-| `docs/figures/` | Active | Rendered verification figures (`fig1`–`fig3`, `fig4`–`fig4c`, `fig5`–`fig5a`) |
-| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 2 Section 2.2 Coarse CFO + Channel enhancements & SNR conversions) |
-| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–5a + Sections 4.1–4.2 & unified Section 7 Decision Matrix for Channel + M2) |
+| `docs/figures/` | Active | Rendered verification figures (`fig1`–`fig3`, `fig4`–`fig4c`, `fig5`–`fig5a`, `fig6`) |
+| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 3 Section 3.1 Task 3 LTF Timing) |
+| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–6 + Sections 4.1–4.3 & Decision Matrix) |
+| `docs/task3_ltf_timing_notes.md` | Done | Complete Task 3 study notes, academic/standard equation sources, and quantitative evidence tables |
 
 ---
 
@@ -97,9 +98,9 @@
   - [x] Task 1: STF-based packet detection (`stf_autocorrelation` + `detect_packet` with $L=32, \gamma=0.40, K=16$, $P_{FA}$ & $L/\gamma/K$ sweeps, `5/5` passed)
   - [x] Task 2: Coarse CFO estimation & compensation (`estimate_coarse_cfo` reusing $P(d)$ with `offset=32, avg_len=32` + `compensate_cfo` NCO, $\pm 625\text{ kHz}$ range, wrap-around, AWGN RMSE, `4/4` new tests passed)
   - *(Optional Bonus AGC deferred until after Milestone 7 — see Post-Project Bonus below)*
-- [ ] **Milestone 3 — Precision Timing & Residual CFO (Phase I Tasks 3, 4 & 5)**
-  - [ ] Task 3: LTF cross-correlation packet timing acquisition ($T_1, T_2$ peak detection)
-  - [ ] Task 4: Fine CFO estimation & compensation ($\pm 156.25\text{ kHz}$ range, combined coarse+fine tests)
+- [ ] **Milestone 3 — Precision Timing & Residual CFO (Phase I Tasks 3, 4 & 5)** *(IN PROGRESS — Task 3 complete, `34/34` suite)*
+  - [x] Task 3: LTF cross-correlation packet timing acquisition (`ltf_cross_correlation` + `acquire_ltf_timing` with `dual_normalized` & `first_peak(0.4, lookback=16)`, `T1/T2` spacing, burst/CFO/NLOS tests, `fig6`, `5/5` new tests passed)
+  - [ ] Task 4: Fine CFO estimation & compensation ($\pm 156.25\text{ kHz}$ range, combined coarse+fine tests) — *NEXT PIECE*
   - [ ] Task 5: CP-based OFDM symbol timing & multipath delay-spread / FFT window position study
 - [ ] **Milestone 4 — Channel Estimation, Equalization & Data Recovery (Phase I Tasks 6 & 7)**
   - [ ] Task 6: LTF channel estimation ($\widehat{H}[k]$) and frequency-domain equalization (ZF vs. MMSE, pilot phase tracking)
@@ -119,7 +120,8 @@
 
 ## 4. Immediate Next Action
 
-> **Current State:** **Milestone 2 Tasks 1 & 2 (STF Detection + Coarse CFO Estimation & NCO Compensation) are COMPLETE!** `src/ofdm/sync.py` (`estimate_coarse_cfo` + `compensate_cfo`), `tests/test_sync.py` (`9/9`, full suite **`25/25` passed**), verification/sweep figures `fig5` & `fig5a`, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are updated.
+> **Current State:** **Milestone 3 — Task 3 (LTF-Based Packet Timing Acquisition) is COMPLETE!** `ltf_cross_correlation()` & `acquire_ltf_timing()` in `src/ofdm/sync.py`, `5/5` new Task 3 tests (`14/14` in `tests/test_sync.py`, **`34/34` full suite**), `fig6_ltf_timing_acquisition.png`, `docs/task3_ltf_timing_notes.md`, and all project docs are updated.
 
-1. **Begin Milestone 3 — Phase I Task 3 (LTF-Based Packet Timing Acquisition):** Construct the IEEE 802.11a Clause 17.3.3 LTF 64-sample time-domain reference sequence (`T1`), implement LTF cross-correlation packet timing acquisition to locate `T1` and verify `T2 = T1 + 64`, test with known timing offsets and AWGN, and generate verification plots.
-2. **Post-Project Reminder:** Once Milestones 3–7 are complete, remind the user to implement the **Optional Bonus (+2 marks) AGC** module (`src/ofdm/agc.py`).
+1. **Continue Milestone 3 — Phase I Task 4 (Fine CFO Estimation & Compensation using LTF):** Implement `estimate_fine_cfo()` using $P_{\text{LTF}}(d_{T_1})$ over `T1` and `T2` (not `GI2`), verify over $\pm 156.25\text{ kHz}$ and combined Task 1 $\rightarrow$ 2 $\rightarrow$ 3 $\rightarrow$ 4 handoff under AWGN.
+2. Then **Task 5 (CP-Based OFDM Symbol Timing & Delay-Spread / FFT Window Analysis)** to complete Milestone 3.
+3. **Post-Project Reminder:** Once Milestones 3–7 are complete, remind the user to implement the **Optional Bonus (+2 marks) AGC** module (`src/ofdm/agc.py`).
