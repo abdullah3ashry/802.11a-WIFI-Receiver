@@ -99,11 +99,11 @@ def test_fixed_point_numerical_range_overflow_and_agc_interaction():
     d0 = 160
     rx_nom = apply_timing_offset(pkt, leading_zeros=d0, trailing_zeros=80)
 
-    # 1. Under-allocated accumulator integer width (Q4.12 -> [-8, +8)) overflows on 64-tap LTF MAC,
-    # whereas Q10.14 (8 guard bits) has 0 accumulator overflows
+    # 1. Under-allocated accumulator integer width (Q4.6 -> [-8, +8)) overflows on 64-tap LTF MAC,
+    # whereas default W=10 Q10.8 (8 guard bits) has 0 accumulator overflows
     cfg_tight_acc = FixedPointConfig(
-        sample_fmt=QFormat(2, 14),
-        acc_fmt=QFormat(4, 12, overflow="wrap"),
+        sample_fmt=QFormat(2, 8),
+        acc_fmt=QFormat(4, 6, overflow="wrap"),
     )
     cfg_ok = FixedPointConfig()
     stats_tight: dict[str, QuantStats] = {}
@@ -113,19 +113,23 @@ def test_fixed_point_numerical_range_overflow_and_agc_interaction():
     assert stats_tight["acc"].overflow_count > 0
     assert stats_ok["acc"].overflow_count == 0
 
-    # 2. Phase format range: Q2.14 ([-2, +2) rad) clips +550 kHz coarse CFO (2.76 rad -> 2.0 rad = 398 kHz),
-    # whereas Q3.13 ([-4, +4) rad) covers the full (-pi, +pi] range with 0 phase clipping
-    rx_550 = apply_cfo(rx_nom, cfo_hz=550_000.0)
-    cfg_q2_phase = FixedPointConfig(phase_fmt=QFormat(2, 14, overflow="saturate"))
+    # 2. Phase format range: Q2.8 ([-2, +2) rad) clips +550 kHz coarse CFO (2.76 rad -> 2.0 rad = 398 kHz),
+    # whereas Q3.7 (W=10 default) and Q3.13 (W=16) cover (-pi, +pi] with 0 phase clipping
+    # Scale to nominal -12 dBFS ADC level (1.6x, RMS ~ 0.25) so 10-bit Q2.8 products use full dynamic range
+    rx_550 = apply_cfo(apply_gain(rx_nom, 1.6), cfo_hz=550_000.0)
+    cfg_q2_phase = FixedPointConfig(phase_fmt=QFormat(2, 8, overflow="saturate"))
     st_q2: dict[str, QuantStats] = {}
     p_stf, _, _, _ = stf_autocorrelation_fixed(rx_550, config=cfg_q2_phase, stats=st_q2)
     _, st_idx, _ = detect_packet_fixed(rx_550, config=cfg_q2_phase)
     assert st_idx is not None
     cfo_q2 = estimate_coarse_cfo_fixed(p_stf, st_idx, config=cfg_q2_phase, stats=st_q2)
-    cfo_q3 = estimate_coarse_cfo_fixed(p_stf, st_idx, config=cfg_ok)
+    cfo_q3_w10 = estimate_coarse_cfo_fixed(p_stf, st_idx, config=cfg_ok)
+    p_stf_16, _, _, _ = stf_autocorrelation_fixed(rx_550, config=FixedPointConfig.from_word_length(16))
+    cfo_q3_w16 = estimate_coarse_cfo_fixed(p_stf_16, st_idx, config=FixedPointConfig.from_word_length(16))
     assert st_q2["phase"].overflow_count == 1
     assert abs(cfo_q2 - 397_887.0) < 2_000.0
-    assert abs(cfo_q3 - 550_000.0) < 150.0
+    assert abs(cfo_q3_w10 - 550_000.0) < 4_000.0
+    assert abs(cfo_q3_w16 - 550_000.0) < 150.0
 
     # 3. 10-bit fixed-point receiver under +20 dB saturation and -36 dB underflow:
     # Without AGC, +20 dB saturates/wraps ADC and -36 dB starves in 10-bit LSBs (64-QAM fails);
@@ -214,43 +218,53 @@ def test_fixed_point_cfo_estimation_and_nco_lut_vs_floating_point():
     d0 = 120
     t1_true = d0 + 160 + N_GI2
     rx_base = apply_timing_offset(pre, leading_zeros=d0, trailing_zeros=60)
-    cfg16 = FixedPointConfig()
+    cfg10 = FixedPointConfig()  # W=10 selected default
+    cfg16 = FixedPointConfig.from_word_length(16)
 
-    # 1. Coarse & Fine CFO parity vs float across wide range
+    # 1. Coarse & Fine CFO parity vs float across wide range (both W=10 @ -12 dBFS & W=16)
+    rx_base_agc = apply_gain(rx_base, 1.6)
     for cfo_hz in (-590_000.0, -240_000.0, 0.0, 250_000.0, 580_000.0):
-        rx = apply_cfo(rx_base, cfo_hz=cfo_hz, fs=FS)
-        p_fl, _, _, _ = stf_autocorrelation(rx)
-        p_fx, _, _, _ = stf_autocorrelation_fixed(rx, config=cfg16)
-        _, st_fl, _ = detect_packet(rx)
-        _, st_fx, _ = detect_packet_fixed(rx, config=cfg16)
-        assert st_fl is not None and st_fx is not None
-
+        rx_16 = apply_cfo(rx_base, cfo_hz=cfo_hz, fs=FS)
+        rx_10 = apply_cfo(rx_base_agc, cfo_hz=cfo_hz, fs=FS)
+        p_fl, _, _, _ = stf_autocorrelation(rx_16)
+        _, st_fl, _ = detect_packet(rx_16)
+        assert st_fl is not None
         c_fl = estimate_coarse_cfo(p_fl, st_fl)
-        c_fx = estimate_coarse_cfo_fixed(p_fx, st_fx, config=cfg16)
-        assert abs(c_fx - c_fl) < 350.0
+        f_fl = estimate_fine_cfo(compensate_cfo(rx_16, c_fl), t1_idx=t1_true)
 
-        rx_c_fl = compensate_cfo(rx, c_fl)
-        rx_c_fx = compensate_cfo_fixed(rx, c_fx, config=cfg16)
-        f_fl = estimate_fine_cfo(rx_c_fl, t1_idx=t1_true)
-        f_fx = estimate_fine_cfo_fixed(rx_c_fx, t1_idx=t1_true, config=cfg16)
-        assert abs((c_fx + f_fx) - (c_fl + f_fl)) < 150.0
+        for rx_in, cfg, c_tol, tot_tol in (
+            (rx_10, cfg10, 4_000.0, 1_000.0),
+            (rx_16, cfg16, 350.0, 150.0),
+        ):
+            p_fx, _, _, _ = stf_autocorrelation_fixed(rx_in, config=cfg)
+            _, st_fx, _ = detect_packet_fixed(rx_in, config=cfg)
+            assert st_fx is not None
+            c_fx = estimate_coarse_cfo_fixed(p_fx, st_fx, config=cfg)
+            assert abs(c_fx - c_fl) < c_tol
+            rx_c_fx = compensate_cfo_fixed(rx_in, c_fx, config=cfg)
+            f_fx = estimate_fine_cfo_fixed(rx_c_fx, t1_idx=t1_true, config=cfg)
+            assert abs((c_fx + f_fx) - (c_fl + f_fl)) < tot_tol
 
-    # 2. NCO LUT bit-width sweep: LUT error shrinks exponentially as nco_lut_bits grows
+    # 2. NCO LUT bit-width sweep: isolate LUT width at W=16, plus check W=10 default NCO
     cfo_test = 240_000.0
     rx_cfo = apply_cfo(rx_base, cfo_hz=cfo_test)
     ref_fl = compensate_cfo(rx_cfo, cfo_test)
 
     nco_rmses = {}
     for lut_b in (5, 7, 10, 12):
-        cfg_lut = FixedPointConfig(nco_fcw_bits=20, nco_lut_bits=lut_b)
+        cfg_lut = FixedPointConfig.from_word_length(16, nco_fcw_bits=20, nco_lut_bits=lut_b)
         out_fx = compensate_cfo_fixed(rx_cfo, cfo_test, config=cfg_lut)
         nco_rmses[lut_b] = float(np.sqrt(np.mean(np.abs(out_fx[d0 : d0 + 320] - ref_fl[d0 : d0 + 320]) ** 2)))
     assert nco_rmses[12] < nco_rmses[10] < nco_rmses[7] < nco_rmses[5]
     assert nco_rmses[10] < 1e-3  # < -60 dB RMS relative error at 10-bit LUT
 
-    # 3. Direct trig NCO (nco_lut_bits=None) + FCW precision check
-    cfg_fcw12 = FixedPointConfig(nco_fcw_bits=12, nco_lut_bits=None)
-    cfg_fcw20 = FixedPointConfig(nco_fcw_bits=20, nco_lut_bits=None)
+    out_fx_w10 = compensate_cfo_fixed(rx_cfo, cfo_test, config=cfg10)
+    nco_rms_w10 = float(np.sqrt(np.mean(np.abs(out_fx_w10[d0 : d0 + 320] - ref_fl[d0 : d0 + 320]) ** 2)))
+    assert nco_rms_w10 < 3.5e-3
+
+    # 3. Direct trig NCO (nco_lut_bits=None) + FCW precision check (isolated at W=16)
+    cfg_fcw12 = FixedPointConfig.from_word_length(16, nco_fcw_bits=12, nco_lut_bits=None)
+    cfg_fcw20 = FixedPointConfig.from_word_length(16, nco_fcw_bits=20, nco_lut_bits=None)
     rx_small = apply_cfo(rx_base, cfo_hz=2_441.0)
     res_12 = estimate_fine_cfo_fixed(
         compensate_cfo_fixed(rx_small, 2_441.0, config=cfg_fcw12), t1_idx=t1_true, config=cfg_fcw12
@@ -263,7 +277,7 @@ def test_fixed_point_cfo_estimation_and_nco_lut_vs_floating_point():
 
 
 def test_fixed_point_receiver_all_7_system_tests_parity_with_float():
-    """Verify 16-bit fixed-point receiver matches floating-point across all 7 §5.1 tests."""
+    """Verify W=10 (selected default) and W=16 fixed-point receivers match float across all 7 §5.1 tests."""
     payload = b"CIE478-PHASE3-FIXED-VS-FLOAT-PARITY!"
     pkt = generate_packet(payload, rate_mbps=24, scrambler_seed=0b1011011)
     p_flat = float(np.mean(np.abs(pkt) ** 2))
@@ -310,22 +324,24 @@ def test_fixed_point_receiver_all_7_system_tests_parity_with_float():
         ),
     ]
 
-    cfg = FixedPointConfig()
+    cfg10 = FixedPointConfig()  # W=10 selected default
+    cfg16 = FixedPointConfig.from_word_length(16)
     for name, rx in scenarios:
         res_fl = receive_packet(rx)
-        res_fx, stats = receive_packet_fixed(rx, config=cfg, return_stats=True)
         assert res_fl.psdu == payload, f"float failed {name}"
-        assert res_fx.psdu == payload, f"fixed failed {name}"
-        assert res_fx.t1_idx == res_fl.t1_idx, f"t1 mismatch on {name}"
-        assert res_fx.cp_sym_start_idx == res_fl.cp_sym_start_idx, f"cp mismatch on {name}"
-        assert res_fx.total_cfo_hz is not None and res_fl.total_cfo_hz is not None
-        assert abs(res_fx.total_cfo_hz - res_fl.total_cfo_hz) < 150.0, f"cfo diff on {name}"
-        assert stats["adc"].overflow_count == 0
-        assert stats["acc"].overflow_count == 0
+        for label, cfg, cfo_tol in (("W10", cfg10, 300.0), ("W16", cfg16, 150.0)):
+            res_fx, stats = receive_packet_fixed(rx, config=cfg, return_stats=True)
+            assert res_fx.psdu == payload, f"fixed {label} failed {name}"
+            assert res_fx.t1_idx == res_fl.t1_idx, f"t1 mismatch on {name} ({label})"
+            assert res_fx.cp_sym_start_idx == res_fl.cp_sym_start_idx, f"cp mismatch on {name} ({label})"
+            assert res_fx.total_cfo_hz is not None and res_fl.total_cfo_hz is not None
+            assert abs(res_fx.total_cfo_hz - res_fl.total_cfo_hz) < cfo_tol, f"cfo diff on {name} ({label})"
+            for key in ("adc", "acc", "phase", "llr"):
+                assert stats[key].overflow_count == 0, f"{key} overflow on {name} ({label})"
 
     # Verify +660 kHz wrap-around limitation behaves identically in fixed-point
     rx_over = apply_cfo(apply_timing_offset(pkt, leading_zeros=180, trailing_zeros=100), 660_000.0)
-    res_over_fx = receive_packet_fixed(rx_over, config=cfg)
+    res_over_fx = receive_packet_fixed(rx_over, config=cfg10)
     assert res_over_fx.detected is True
     assert res_over_fx.coarse_cfo_hz is not None and res_over_fx.coarse_cfo_hz < -500_000.0
     assert res_over_fx.psdu != payload
@@ -358,15 +374,17 @@ def test_fixed_point_vs_floating_point_ber_across_word_lengths_and_rounding():
                 errs += (payload_len * 8) // 2
         return errs / total_bits
 
-    # 1. 54 Mbps (64-QAM R=3/4) @ 20 dB: W=6 fails severely, W=12..16 matches float (0 errors)
+    # 1. 54 Mbps (64-QAM R=3/4) @ 20 dB: W=6 fails severely, W=10..16 matches float (0 errors)
     ber_54_fl = _run_ber(54, 20.0, None)
     ber_54_w6 = _run_ber(54, 20.0, FixedPointConfig.from_word_length(6))
     ber_54_w8 = _run_ber(54, 20.0, FixedPointConfig.from_word_length(8))
+    ber_54_w10 = _run_ber(54, 20.0, FixedPointConfig())
     ber_54_w12 = _run_ber(54, 20.0, FixedPointConfig.from_word_length(12))
     ber_54_w16 = _run_ber(54, 20.0, FixedPointConfig.from_word_length(16))
 
     assert ber_54_fl == 0.0
     assert ber_54_w6 > 0.15
+    assert ber_54_w10 == 0.0
     assert ber_54_w12 == 0.0
     assert ber_54_w16 == 0.0
     assert ber_54_w6 >= ber_54_w8 >= ber_54_w16

@@ -181,27 +181,31 @@ class FixedPointConfig:
     """
     Complete `Qm.n` fixed-point register profile for the IEEE 802.11a receiver.
 
-    Default 16-bit hardware profile (with 24-bit MAC accumulators):
-      - `sample_fmt`     : Q2.14  (W=16, [-2, +2))    -- baseband I/Q samples & LTF ref
-      - `acc_fmt`        : Q10.14 (W=24, [-512, +512))-- 8 guard bits for 64-tap MACs
-      - `metric_fmt`     : Q3.13  (W=16, [-4, +4))    -- M(d) in [0, 1] & dual score in [0, 2]
-      - `phase_fmt`      : Q3.13  (W=16, [-4, +4))    -- phase angles in (-pi, +pi] rad
-      - `nco_fcw_bits`   : 20     (19.07 Hz step @ 20 MHz)
-      - `nco_lut_bits`   : 10     (1024-entry quantized cos/sin LUT)
-      - `nco_phasor_fmt` : Q2.14  (W=16, [-2, +2))    -- exact +/-1.0 unit-circle phasor
-      - `eq_fmt`         : Q4.12  (W=16, [-8, +8))    -- post-FFT H_hat & equalized symbols
-      - `llr_fmt`        : Q8.8   (W=16, [-128, +128)) -- soft demapper bit metrics (64-QAM + AGC |H|^2)
+    Default 10-bit Pareto-optimal hardware profile (with 18-bit MAC accumulators,
+    matching `FixedPointConfig.from_word_length(10)`):
+      - `sample_fmt`     : Q2.8  (W=10, [-2, +1.996094]) -- baseband I/Q samples & LTF ref
+      - `acc_fmt`        : Q10.8 (W=18, [-512, +511.996])-- 8 guard bits for 64-tap MACs
+      - `metric_fmt`     : Q3.7  (W=10, [-4, +3.992188]) -- M(d) in [0, 1] & dual score in [0, 2]
+      - `phase_fmt`      : Q3.7  (W=10, [-4, +3.992188]) -- phase angles in (-pi, +pi] rad
+      - `nco_fcw_bits`   : 20    (19.07 Hz step @ 20 MHz)
+      - `nco_lut_bits`   : 10    (1024-entry quantized cos/sin LUT)
+      - `nco_phasor_fmt` : Q2.8  (W=10, [-2, +1.996094]) -- exact +/-1.0 unit-circle phasor
+      - `eq_fmt`         : Q4.6  (W=10, [-8, +7.984375]) -- post-FFT H_hat & equalized symbols
+      - `llr_fmt`        : Q8.2  (W=10, [-128, +127.75]) -- soft demapper bit metrics (64-QAM + AGC |H|^2)
+
+    `QFormat` defaults to `rounding="round"` and `overflow="saturate"`.
+    Use `FixedPointConfig.from_word_length(16)` for the 16-bit high-precision benchmark.
     """
 
-    sample_fmt: QFormat = field(default_factory=lambda: QFormat(2, 14))
-    acc_fmt: QFormat = field(default_factory=lambda: QFormat(10, 14))
-    metric_fmt: QFormat = field(default_factory=lambda: QFormat(3, 13))
-    phase_fmt: QFormat = field(default_factory=lambda: QFormat(3, 13))
+    sample_fmt: QFormat = field(default_factory=lambda: QFormat(2, 8))
+    acc_fmt: QFormat = field(default_factory=lambda: QFormat(10, 8))
+    metric_fmt: QFormat = field(default_factory=lambda: QFormat(3, 7))
+    phase_fmt: QFormat = field(default_factory=lambda: QFormat(3, 7))
     nco_fcw_bits: int = 20
     nco_lut_bits: int | None = 10
-    nco_phasor_fmt: QFormat = field(default_factory=lambda: QFormat(2, 14))
-    eq_fmt: QFormat = field(default_factory=lambda: QFormat(4, 12))
-    llr_fmt: QFormat = field(default_factory=lambda: QFormat(8, 8))
+    nco_phasor_fmt: QFormat = field(default_factory=lambda: QFormat(2, 8))
+    eq_fmt: QFormat = field(default_factory=lambda: QFormat(4, 6))
+    llr_fmt: QFormat = field(default_factory=lambda: QFormat(8, 2))
     quantize_post_fft: bool = True
     agc_pre_adc: bool = True
 

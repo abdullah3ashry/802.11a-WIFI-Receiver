@@ -1910,17 +1910,51 @@ def make_decoder_verification_figure(out_path: Path) -> dict:
         mp_zf_csi.append(es_csi / total_bits_mp)
         mp_mmse_hard.append(eh_mmse / total_bits_mp)
 
-    def _plot_ber(ax: plt.Axes, x: np.ndarray, y: list[float], floor: float, color: str, ls: str, marker: str, label: str) -> None:
+    def _plot_ber(
+        ax: plt.Axes,
+        x: np.ndarray,
+        y: list[float],
+        floor: float,
+        color: str,
+        ls: str,
+        marker: str,
+        label: str,
+        *,
+        ub_dx: float = 0.0,
+        zorder: int = 4,
+    ) -> None:
         y_arr = np.asarray(y, dtype=np.float64)
-        pos = y_arr > 0
-        if np.any(pos):
-            ax.semilogy(x[pos], y_arr[pos], linestyle=ls, marker=marker, markersize=5, linewidth=1.6, color=color, label=label)
-        if np.any(~pos):
+        xs_nz, ys_nz = [], []
+        xs_ub, ys_ub = [], []
+        prev_x, prev_y = None, None
+        for idx, (xv, yv) in enumerate(zip(x, y_arr)):
+            if yv > 0:
+                xs_nz.append(float(xv))
+                ys_nz.append(float(yv))
+                prev_x, prev_y = float(xv), float(yv)
+            else:
+                x_ub = float(xv) + ub_dx
+                xs_ub.append(x_ub)
+                ys_ub.append(floor)
+                if prev_x is not None and prev_y is not None:
+                    ax.semilogy(
+                        [prev_x, x_ub],
+                        [prev_y, floor],
+                        linestyle=":",
+                        color=color,
+                        linewidth=1.35,
+                        alpha=0.85,
+                        zorder=zorder - 1,
+                    )
+                prev_x, prev_y = x_ub, floor
+        if xs_nz:
+            ax.semilogy(xs_nz, ys_nz, linestyle=ls, marker=marker, markersize=5, linewidth=1.6, color=color, label=label, zorder=zorder)
+        if xs_ub:
             ax.semilogy(
-                x[~pos], np.full(int(np.sum(~pos)), floor),
+                xs_ub, ys_ub,
                 marker="v", linestyle="None", markersize=6.5, markerfacecolor="white",
-                markeredgecolor=color, markeredgewidth=1.4,
-                label=None if np.any(pos) else f"{label} (0 err)",
+                markeredgecolor=color, markeredgewidth=1.4, zorder=zorder + 1,
+                label=None if xs_nz else f"{label} (0 err)",
             )
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.4, 4.9))
@@ -1930,25 +1964,26 @@ def make_decoder_verification_figure(out_path: Path) -> dict:
     )
 
     floor_awgn = 0.5 / nbits_awgn
-    _plot_ber(ax1, snrs_awgn, b6_h, floor_awgn, color="#1f77b4", ls="--", marker="o", label="6 Mbps (BPSK R=1/2) Hard")
-    _plot_ber(ax1, snrs_awgn, b6_s, floor_awgn, color="#1f77b4", ls="-", marker="s", label="6 Mbps (BPSK R=1/2) Soft")
-    _plot_ber(ax1, snrs_awgn, b18_h, floor_awgn, color="#d62728", ls="--", marker="^", label="18 Mbps (QPSK R=3/4) Hard")
-    _plot_ber(ax1, snrs_awgn, b18_s, floor_awgn, color="#d62728", ls="-", marker="D", label="18 Mbps (QPSK R=3/4) Soft")
-    _plot_ber(ax1, snrs_awgn, b54_h, floor_awgn, color="#2ca02c", ls="--", marker="P", label="54 Mbps (64-QAM R=3/4) Hard")
-    _plot_ber(ax1, snrs_awgn, b54_s, floor_awgn, color="#2ca02c", ls="-", marker="*", label="54 Mbps (64-QAM R=3/4) Soft")
+    _plot_ber(ax1, snrs_awgn, b6_h, floor_awgn, color="#1f77b4", ls="--", marker="o", label="6 Mbps (BPSK R=1/2) Hard", ub_dx=-0.24)
+    _plot_ber(ax1, snrs_awgn, b6_s, floor_awgn, color="#1f77b4", ls="-", marker="s", label="6 Mbps (BPSK R=1/2) Soft", ub_dx=-0.10, zorder=5)
+    _plot_ber(ax1, snrs_awgn, b18_h, floor_awgn, color="#d62728", ls="--", marker="^", label="18 Mbps (QPSK R=3/4) Hard", ub_dx=+0.04)
+    _plot_ber(ax1, snrs_awgn, b18_s, floor_awgn, color="#d62728", ls="-", marker="D", label="18 Mbps (QPSK R=3/4) Soft", ub_dx=+0.18, zorder=5)
+    _plot_ber(ax1, snrs_awgn, b54_h, floor_awgn, color="#2ca02c", ls="--", marker="P", label="54 Mbps (64-QAM R=3/4) Hard", ub_dx=-0.04)
+    _plot_ber(ax1, snrs_awgn, b54_s, floor_awgn, color="#2ca02c", ls="-", marker="*", label="54 Mbps (64-QAM R=3/4) Soft", ub_dx=+0.28, zorder=5)
     ax1.axhline(1.0 / nbits_awgn, color="gray", linestyle=":", linewidth=1.0, label=f"1-error floor ({1/nbits_awgn:.1e}); \u25bd=0 err")
     ax1.set_title(f"AWGN Coded BER ({nbits_awgn:,} bits/SNR)")
     ax1.set_xlabel("Time-Domain SNR (dB)")
     ax1.set_ylabel("Coded Bit Error Rate (BER)")
+    ax1.set_xlim(-2.6, 14.6)
     ax1.set_ylim(2e-5, 0.7)
     ax1.grid(True, which="both", alpha=0.25)
     ax1.legend(loc="lower left", fontsize=7.0)
 
     floor_mp = 0.5 / total_bits_mp
-    _plot_ber(ax2, snrs_mp, mp_zf_hard, floor_mp, color="#d62728", ls="--", marker="o", label="ZF + Hard Viterbi")
-    _plot_ber(ax2, snrs_mp, mp_mmse_hard, floor_mp, color="#ff7f0e", ls="-.", marker="^", label="MMSE + Hard Viterbi")
-    _plot_ber(ax2, snrs_mp, mp_zf_soft, floor_mp, color="#9467bd", ls=":", marker="D", label="ZF + Unweighted Soft Viterbi")
-    _plot_ber(ax2, snrs_mp, mp_zf_csi, floor_mp, color="#2ca02c", ls="-", marker="s", label="ZF + CSI Soft Viterbi (|H[k]|^2)")
+    _plot_ber(ax2, snrs_mp, mp_zf_hard, floor_mp, color="#d62728", ls="--", marker="o", label="ZF + Hard Viterbi", ub_dx=+0.14)
+    _plot_ber(ax2, snrs_mp, mp_mmse_hard, floor_mp, color="#ff7f0e", ls="-.", marker="^", label="MMSE + Hard Viterbi", ub_dx=-0.14)
+    _plot_ber(ax2, snrs_mp, mp_zf_soft, floor_mp, color="#9467bd", ls=":", marker="D", label="ZF + Unweighted Soft Viterbi", ub_dx=0.0)
+    _plot_ber(ax2, snrs_mp, mp_zf_csi, floor_mp, color="#2ca02c", ls="-", marker="s", label="ZF + CSI Soft Viterbi (|H[k]|^2)", ub_dx=0.0, zorder=5)
     ax2.axhline(1.0 / total_bits_mp, color="gray", linestyle=":", linewidth=1.0, label=f"1-error floor ({1/total_bits_mp:.1e}); \u25bd=0 err")
     ax2.set_title("Deep Null (h = [1, -0.95]), 24 Mbit/s 16-QAM R=1/2")
     ax2.set_xlabel("Time-Domain SNR (dB)")
@@ -2345,29 +2380,56 @@ def make_phase2_ber_figure(out_path: Path) -> dict:
     r12_mp = _run_awgn_sync(12, [2, 4, 5, 6, 7, 8, 10, 12], n_awgn_pkts, seed=5312, taps=taps_mp)
     r12_ray = _run_rayleigh_sync([4, 6, 8, 10, 12, 14, 16, 18, 22], n_ray_pkts, seed=5412)
 
-    def _plot_ber_curve(ax, records: list[dict], color: str, label: str, marker: str = "o", ls: str = "-") -> None:
+    def _plot_ber_curve(
+        ax,
+        records: list[dict],
+        color: str,
+        label: str,
+        marker: str = "o",
+        ls: str = "-",
+        *,
+        ub_dx: float = 0.0,
+        zorder: int = 4,
+    ) -> None:
         xs_nz, ys_nz = [], []
         xs_ub, ys_ub = [], []
-        for idx, rec in enumerate(records):
+        prev_x, prev_y = None, None
+        for rec in records:
             if rec["is_upper_bound"]:
-                xs_ub.append(rec["snr_db"])
-                ys_ub.append(rec["ucb95"])
-                if idx > 0 and not records[idx - 1]["is_upper_bound"]:
+                x_ub = rec["snr_db"] + ub_dx
+                y_ub = rec["ucb95"]
+                xs_ub.append(x_ub)
+                ys_ub.append(y_ub)
+                if prev_x is not None and prev_y is not None:
                     ax.semilogy(
-                        [records[idx - 1]["snr_db"], rec["snr_db"]],
-                        [records[idx - 1]["ber"], rec["ucb95"]],
+                        [prev_x, x_ub],
+                        [prev_y, y_ub],
                         linestyle=":",
                         color=color,
                         linewidth=1.4,
                         alpha=0.85,
+                        zorder=zorder - 1,
                     )
+                prev_x, prev_y = x_ub, y_ub
             else:
                 xs_nz.append(rec["snr_db"])
                 ys_nz.append(rec["ber"])
+                prev_x, prev_y = rec["snr_db"], rec["ber"]
         if xs_nz:
-            ax.semilogy(xs_nz, ys_nz, marker=marker, linestyle=ls, color=color, linewidth=2.0, markersize=5.5, label=label)
+            ax.semilogy(xs_nz, ys_nz, marker=marker, linestyle=ls, color=color, linewidth=2.0, markersize=5.5, label=label, zorder=zorder)
         if xs_ub:
-            ax.semilogy(xs_ub, ys_ub, marker="v", linestyle="None", color=color, markerfacecolor="white", markeredgewidth=1.6, markersize=7.8, zorder=5)
+            ax.semilogy(
+                xs_ub,
+                ys_ub,
+                marker="v",
+                linestyle="None",
+                color=color,
+                markerfacecolor="white",
+                markeredgewidth=1.6,
+                markersize=7.8,
+                zorder=zorder + 1,
+                label=None if xs_nz else f"{label} (95% UCB)",
+            )
 
     fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.8, 6.2))
     fig.suptitle(
@@ -2378,11 +2440,11 @@ def make_phase2_ber_figure(out_path: Path) -> dict:
     )
 
     # Panel A: Multi-rate AWGN + Combined Sync Impairments
-    _plot_ber_curve(ax_l, r6, "#1f77b4", "6 Mbps (BPSK R=1/2) — Full Blind RX", marker="o")
-    _plot_ber_curve(ax_l, r12, "#2ca02c", "12 Mbps (QPSK R=1/2) — Full Blind RX", marker="s")
-    _plot_ber_curve(ax_l, r24, "#ff7f0e", "24 Mbps (16-QAM R=1/2) — Full Blind RX", marker="^")
-    _plot_ber_curve(ax_l, r54, "#d62728", "54 Mbps (64-QAM R=3/4) — Full Blind RX", marker="D")
-    _plot_ber_curve(ax_l, r24_ideal, "#555555", "24 Mbps Ideal-Sync Ref (no d0/CFO)", marker="x", ls="--")
+    _plot_ber_curve(ax_l, r6, "#1f77b4", "6 Mbps (BPSK R=1/2) — Full Blind RX", marker="o", ub_dx=0.0)
+    _plot_ber_curve(ax_l, r12, "#2ca02c", "12 Mbps (QPSK R=1/2) — Full Blind RX", marker="s", ub_dx=0.0)
+    _plot_ber_curve(ax_l, r24, "#ff7f0e", "24 Mbps (16-QAM R=1/2) — Full Blind RX", marker="^", ub_dx=-0.16, zorder=4)
+    _plot_ber_curve(ax_l, r54, "#d62728", "54 Mbps (64-QAM R=3/4) — Full Blind RX", marker="D", ub_dx=0.0)
+    _plot_ber_curve(ax_l, r24_ideal, "#555555", "24 Mbps Ideal-Sync Ref (no d0/CFO)", marker="x", ls="--", ub_dx=+0.16, zorder=6)
 
     ucb_50k = ber_upper_bound(n_awgn_pkts * bits_per_pkt, 0.95)
     ax_l.axhline(ucb_50k, color="#666666", linestyle=":", linewidth=1.1, label=f"95% UCB line (N=50k: {ucb_50k:.2e})")
@@ -2397,9 +2459,9 @@ def make_phase2_ber_figure(out_path: Path) -> dict:
     ax_l.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.6, frameon=True)
 
     # Panel B: Channel Impact at 12 Mbps QPSK R=1/2
-    _plot_ber_curve(ax_r, r12, "#2ca02c", "Flat AWGN + Sync (50k bits/SNR)", marker="s")
-    _plot_ber_curve(ax_r, r12_mp, "#1f77b4", "4-Tap Fixed Multipath + Sync (50k bits/SNR)", marker="o")
-    _plot_ber_curve(ax_r, r12_ray, "#d62728", "5-Tap Rayleigh 50 ns NLOS + Sync (80k bits/SNR)", marker="^")
+    _plot_ber_curve(ax_r, r12, "#2ca02c", "Flat AWGN + Sync (50k bits/SNR)", marker="s", ub_dx=-0.14)
+    _plot_ber_curve(ax_r, r12_mp, "#1f77b4", "4-Tap Fixed Multipath + Sync (50k bits/SNR)", marker="o", ub_dx=+0.14, zorder=5)
+    _plot_ber_curve(ax_r, r12_ray, "#d62728", "5-Tap Rayleigh 50 ns NLOS + Sync (80k bits/SNR)", marker="^", ub_dx=0.0)
 
     ucb_80k = ber_upper_bound(n_ray_pkts * bits_per_pkt, 0.95)
     ax_r.axhline(ucb_50k, color="#2ca02c", linestyle=":", linewidth=1.0, alpha=0.7, label=f"95% UCB (N=50k: {ucb_50k:.2e})")
@@ -2447,22 +2509,37 @@ def make_agc_verification_figure(out_path: Path) -> dict:
     # Panel A: Settling envelope across -60 dB to +40 dB inputs
     ax = axes[0, 0]
     scale_summary = {}
-    colors_a = {-60: "#1f77b4", -20: "#2ca02c", 0: "#7f7f7f", 20: "#ff7f0e", 40: "#d62728"}
+    style_a = {
+        -60: ("#1f77b4", "-", 2.8, 0.75, 2),
+        -20: ("#2ca02c", "--", 2.2, 0.90, 3),
+        0: ("#666666", "-.", 1.8, 0.95, 4),
+        20: ("#ff7f0e", ":", 2.1, 0.95, 5),
+        40: ("#d62728", "-", 1.3, 0.95, 6),
+    }
     for sc in (-60, -20, 0, 20, 40):
+        col, ls, lw, alp, zo = style_a[sc]
         lin = 10.0 ** (sc / 20.0)
         rx = apply_timing_offset(apply_gain(pkt, lin), leading_zeros=d0, trailing_zeros=40)
         res = run_agc(rx, target_power=target, alpha=0.125, mu=0.25)
         p_db = 10.0 * np.log10(np.maximum(res.power_profile[d0 : d0 + 260], 1e-12) / target)
-        ax.plot(np.arange(260), p_db, label=f"Input {sc:+d} dB", color=colors_a[sc], linewidth=1.7)
+        ax.plot(np.arange(260), p_db, label=f"Input {sc:+d} dB", color=col, linestyle=ls, linewidth=lw, alpha=alp, zorder=zo)
         p_ltf = float(np.mean(np.abs(res.output[d0 + 192 : d0 + 320]) ** 2))
         scale_summary[sc] = 10.0 * np.log10(p_ltf / target)
-    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.1, label="Target (-12 dBFS)")
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.1, label="Target (-12 dBFS)", zorder=1)
     ax.axvline(160, color="#555555", linestyle=":", linewidth=1.1)
-    ax.text(163, -8.5, "LTF\nstarts", fontsize=8, color="#444444")
+    ax.text(163, 14.5, "LTF\nstarts", fontsize=8, color="#444444")
+    ax.annotate(
+        "All 5 inputs converge within\n\u00b10.05 dB of target by n \u2248 22",
+        xy=(45, 0.2),
+        xytext=(55, 11.5),
+        fontsize=7.8,
+        color="#222222",
+        arrowprops={"arrowstyle": "->", "color": "#444444", "lw": 1.0},
+    )
     ax.set_title("A. Scale-Invariant Power Regulation (-60 to +40 dB)")
     ax.set_xlabel("Samples After Packet Arrival (n - d0)")
     ax.set_ylabel("Output Power Error (dB vs Target)")
-    ax.set_ylim(-10.0, 10.0)
+    ax.set_ylim(-24.0, 24.0)
     ax.grid(True, alpha=0.25)
     ax.legend(loc="lower right", fontsize=7.6, ncol=2)
 
@@ -2509,7 +2586,7 @@ def make_agc_verification_figure(out_path: Path) -> dict:
     ax_c2.set_ylabel("Unfrozen DATA Gain Ripple (dB)", color="#d62728")
     ax.grid(True, alpha=0.25)
     lines = l1 + l2 + [ax.lines[-1]]
-    ax.legend(lines, [ln.get_label() for ln in lines], loc="upper center", fontsize=7.6)
+    ax.legend(lines, [ln.get_label() for ln in lines], loc="center right", fontsize=7.3)
 
     # Panel D: Integrated 54 Mbps 64-QAM Recovery across -120 dB .. +40 dB (AGC ON vs OFF)
     ax = axes[1, 1]
@@ -2541,6 +2618,9 @@ def make_agc_verification_figure(out_path: Path) -> dict:
     w_bar = 0.36
     ax.bar(x_pos - w_bar / 2, psr_off, width=w_bar, color="#aaaaaa", edgecolor="black", label="AGC Disabled (float64)")
     ax.bar(x_pos + w_bar / 2, psr_on, width=w_bar, color="#2ca02c", edgecolor="black", label="AGC Enabled (Stage 0 + Freeze)")
+    for xi, v in zip(x_pos, psr_off):
+        if v == 0.0:
+            ax.text(xi - w_bar / 2, 2.5, "0%", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color="#444444")
     ax.set_xticks(x_pos)
     ax.set_xticklabels([f"{s:+d}" for s in scales_db])
     ax.set_title("D. 54 Mbps Blind RX Recovery Across 160 dB Input Range")
@@ -2748,9 +2828,9 @@ def make_fixed_point_sync_figure(out_path: Path) -> dict:
         sqnr_rnd.append(10.0 * np.log10(p_x / float(np.mean(e_r ** 2))))
         sqnr_trn.append(10.0 * np.log10(p_x / float(np.mean(e_t ** 2))))
         sqnr_thy.append(10.0 * np.log10(p_x / ((2.0 ** (-n_b)) ** 2 / 12.0)))
-    ax.plot(n_list, sqnr_thy, "k:", linewidth=1.6, label="Theoretical round SQNR (+6.02 dB/bit)")
-    ax.plot(n_list, sqnr_rnd, "o-", color="#2ca02c", linewidth=1.9, label="Round-to-nearest (unbiased)")
-    ax.plot(n_list, sqnr_trn, "s--", color="#d62728", linewidth=1.8, label="Truncation (-LSB/2 DC bias)")
+    ax.plot(n_list, sqnr_rnd, "o-", color="#2ca02c", markerfacecolor="white", markeredgewidth=1.8, markersize=7.4, linewidth=2.0, zorder=3, label="Round-to-nearest (unbiased)")
+    ax.plot(n_list, sqnr_thy, "k:", linewidth=1.8, zorder=5, label="Theoretical round SQNR (+6.02 dB/bit)")
+    ax.plot(n_list, sqnr_trn, "s--", color="#d62728", linewidth=1.8, zorder=4, label="Truncation (-LSB/2 DC bias)")
     ax.set_title("A. Q2.n Quantization SQNR: Rounding vs. Truncation")
     ax.set_xlabel("Fractional Bits n")
     ax.set_ylabel("Signal-to-Quantization-Noise Ratio (dB)")
@@ -2784,6 +2864,7 @@ def make_fixed_point_sync_figure(out_path: Path) -> dict:
         cfo_err_w.append(abs((r_fx.total_cfo_hz or 0.0) - (res_fl.total_cfo_hz or 0.0)))
     ax.semilogy(ws, stf_mae, "o-", color="#1f77b4", linewidth=1.8, label="STF Metric MAE vs Float")
     ax.semilogy(ws, ltf_mae, "s-", color="#2ca02c", linewidth=1.8, label="LTF Metric MAE vs Float")
+    ax.axvline(10, color="#2ca02c", linestyle=":", linewidth=1.5, label="Selected W = 10")
     ax_b2 = ax.twinx()
     l_cfo = ax_b2.semilogy(ws, np.maximum(cfo_err_w, 1.0), "^--", color="#ff7f0e", linewidth=1.8, label="|Total CFO_fx - CFO_fl| (Hz)")
     ax.set_title("B. Sync Metric MAE & CFO Error vs. Word Length W")
@@ -2800,12 +2881,15 @@ def make_fixed_point_sync_figure(out_path: Path) -> dict:
     rx_nco = apply_cfo(apply_timing_offset(pre, leading_zeros=120, trailing_zeros=60), 240_000.0)
     ref_nco = compensate_cfo(rx_nco, 240_000.0)
     lut_bits = [4, 6, 8, 10, 12, 14]
-    nco_rms_12, nco_rms_16 = [], []
+    nco_rms_10, nco_rms_12, nco_rms_16 = [], [], []
     for lb in lut_bits:
+        out10 = compensate_cfo_fixed(rx_nco, 240_000.0, config=FixedPointConfig.from_word_length(10, nco_lut_bits=lb))
         out12 = compensate_cfo_fixed(rx_nco, 240_000.0, config=FixedPointConfig.from_word_length(12, nco_lut_bits=lb))
         out16 = compensate_cfo_fixed(rx_nco, 240_000.0, config=FixedPointConfig.from_word_length(16, nco_lut_bits=lb))
+        nco_rms_10.append(float(np.sqrt(np.mean(np.abs(out10[120:440] - ref_nco[120:440]) ** 2))))
         nco_rms_12.append(float(np.sqrt(np.mean(np.abs(out12[120:440] - ref_nco[120:440]) ** 2))))
         nco_rms_16.append(float(np.sqrt(np.mean(np.abs(out16[120:440] - ref_nco[120:440]) ** 2))))
+    ax.semilogy(lut_bits, nco_rms_10, "^-.", color="#2ca02c", linewidth=1.9, label="W=10 (Q2.8 NCO phasor — Selected)")
     ax.semilogy(lut_bits, nco_rms_12, "s--", color="#ff7f0e", linewidth=1.8, label="W=12 (Q2.10 NCO phasor)")
     ax.semilogy(lut_bits, nco_rms_16, "o-", color="#1f77b4", linewidth=2.0, label="W=16 (Q2.14 NCO phasor)")
     ax.axvline(10, color="#2ca02c", linestyle=":", linewidth=1.6, label="Selected LUT = 10 bits (1024 entries)")
@@ -2849,14 +2933,19 @@ def make_fixed_point_sync_figure(out_path: Path) -> dict:
     ax.bar(xp - wb, psr_no_wrp, width=wb, color="#d62728", edgecolor="black", label="No AGC (10-bit wrap)")
     ax.bar(xp, psr_no_sat, width=wb, color="#ff7f0e", edgecolor="black", label="No AGC (10-bit saturate)")
     ax.bar(xp + wb, psr_agc, width=wb, color="#2ca02c", edgecolor="black", label="Pre-ADC AGC + 10-bit wrap")
+    for xi, v_w, v_s in zip(xp, psr_no_wrp, psr_no_sat):
+        if v_w == 0.0:
+            ax.text(xi - wb, 2.5, "0%", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#d62728")
+        if v_s == 0.0:
+            ax.text(xi, 2.5, "0%", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#cc5500")
     ax.set_xticks(xp)
     ax.set_xticklabels([f"{g:+d}" for g in gains_db])
     ax.set_title("D. 10-bit 54 Mbps Recovery: ADC Overflow/Underflow vs. AGC")
     ax.set_xlabel("Channel Amplitude Gain (dB)")
     ax.set_ylabel("Exact Packet Recovery (%)")
-    ax.set_ylim(0, 115)
+    ax.set_ylim(0, 132)
     ax.grid(True, axis="y", alpha=0.25)
-    ax.legend(loc="lower center", fontsize=7.6)
+    ax.legend(loc="upper center", ncol=2, fontsize=7.4, frameon=True)
 
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
@@ -2932,23 +3021,76 @@ def make_fixed_point_ber_figure(out_path: Path) -> dict:
     c54_w8 = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(8), 6500)
     c54_w10_trn = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(10, rounding="trunc"), 6500)
 
-    def _plot_ber_u(ax, records: list[dict], color: str, label: str, marker: str = "o", ls: str = "-") -> None:
+    def _plot_ber_u(
+        ax,
+        records: list[dict],
+        color: str,
+        label: str,
+        *,
+        marker: str = "o",
+        ls: str = "-",
+        lw: float = 2.0,
+        ms: float = 5.8,
+        mfc: str | None = None,
+        mew: float = 1.6,
+        alpha: float = 0.95,
+        zorder: int = 4,
+        ub_dx: float = 0.0,
+    ) -> None:
+        face_col = color if mfc is None else mfc
         xs_nz, ys_nz, xs_ub, ys_ub = [], [], [], []
-        for idx, rec in enumerate(records):
+        prev_x, prev_y = None, None
+        for rec in records:
             if rec["is_upper_bound"]:
-                xs_ub.append(rec["snr_db"])
-                ys_ub.append(rec["ucb95"])
-                if idx > 0 and not records[idx - 1]["is_upper_bound"]:
-                    ax.semilogy([records[idx - 1]["snr_db"], rec["snr_db"]], [records[idx - 1]["ber"], rec["ucb95"]], linestyle=":", color=color, linewidth=1.3, alpha=0.8)
+                x_ub = rec["snr_db"] + ub_dx
+                y_ub = rec["ucb95"]
+                xs_ub.append(x_ub)
+                ys_ub.append(y_ub)
+                if prev_x is not None and prev_y is not None:
+                    ax.semilogy(
+                        [prev_x, x_ub],
+                        [prev_y, y_ub],
+                        linestyle=":",
+                        color=color,
+                        linewidth=1.4,
+                        alpha=0.85,
+                        zorder=zorder - 1,
+                    )
+                prev_x, prev_y = x_ub, y_ub
             else:
                 xs_nz.append(rec["snr_db"])
                 ys_nz.append(rec["ber"])
+                prev_x, prev_y = rec["snr_db"], rec["ber"]
         if xs_nz:
-            ax.semilogy(xs_nz, ys_nz, marker=marker, linestyle=ls, color=color, linewidth=1.9, markersize=5.2, label=label)
+            ax.semilogy(
+                xs_nz,
+                ys_nz,
+                marker=marker,
+                linestyle=ls,
+                color=color,
+                linewidth=lw,
+                markersize=ms,
+                markerfacecolor=face_col,
+                markeredgewidth=mew,
+                alpha=alpha,
+                zorder=zorder,
+                label=label,
+            )
         if xs_ub:
-            ax.semilogy(xs_ub, ys_ub, marker="v", linestyle="None", color=color, markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, zorder=5)
+            ax.semilogy(
+                xs_ub,
+                ys_ub,
+                marker="v",
+                linestyle="None",
+                color=color,
+                markerfacecolor="white",
+                markeredgewidth=1.6,
+                markersize=7.6,
+                zorder=zorder + 1,
+                label=None if xs_nz else f"{label} (95% UCB)",
+            )
 
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.8, 6.0))
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.8, 6.2))
     fig.suptitle(
         "Phase III Section 6: Floating-Point vs. Fixed-Point (Qm.n) BER Comparison (d0 = 160, CFO = +240 kHz)",
         fontsize=11.6,
@@ -2956,29 +3098,34 @@ def make_fixed_point_ber_figure(out_path: Path) -> dict:
         y=0.98,
     )
 
-    _plot_ber_u(ax_l, c12_fl, "#111111", "Float64 Reference", marker="x", ls="--")
-    _plot_ber_u(ax_l, c12_w16, "#2ca02c", "Fixed W=16 (Q2.14 / Q10.14)", marker="o")
-    _plot_ber_u(ax_l, c12_w10, "#1f77b4", "Fixed W=10 (Q2.8)", marker="s")
-    _plot_ber_u(ax_l, c12_w8, "#ff7f0e", "Fixed W=8 (Q2.6)", marker="^")
-    _plot_ber_u(ax_l, c12_w6, "#d62728", "Fixed W=6 (Q2.4)", marker="d")
+    ucb_15 = c12_fl[-1]["ucb95"]
+    ax_l.axhline(ucb_15, color="#777777", linestyle=":", linewidth=1.0, zorder=1)
+    _plot_ber_u(ax_l, c12_w6, "#d62728", "Fixed W=6 (Q2.4)", marker="d", ls="-", lw=1.9, ms=5.5, zorder=3, ub_dx=0.0)
+    _plot_ber_u(ax_l, c12_w8, "#ff7f0e", "Fixed W=8 (Q2.6)", marker="^", ls="-.", lw=1.9, ms=5.8, zorder=4, ub_dx=+0.16)
+    _plot_ber_u(ax_l, c12_w10, "#1f77b4", "Fixed W=10 (Q2.8 \u2014 Selected)", marker="s", ls="-", lw=3.0, ms=6.2, alpha=0.82, zorder=5, ub_dx=-0.16)
+    _plot_ber_u(ax_l, c12_w16, "#2ca02c", "Fixed W=16 (Q2.14)", marker="o", mfc="none", mew=1.8, ls="--", lw=1.8, ms=8.4, zorder=6, ub_dx=0.0)
+    _plot_ber_u(ax_l, c12_fl, "#111111", "Float64 Reference", marker="x", mew=1.8, ls=":", lw=1.8, ms=7.2, zorder=7, ub_dx=-0.32)
     ax_l.plot([], [], marker="v", linestyle="None", color="black", markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, label="Open triangle: 95% UCB (< 1.46e-4)")
     ax_l.set_title("12 Mbps QPSK R=1/2 (20,480 bits/SNR)")
     ax_l.set_xlabel("Active-Packet Time-Domain SNR (dB)")
     ax_l.set_ylabel("Effective End-to-End BER")
+    ax_l.set_xlim(1.5, 10.6)
     ax_l.set_ylim(7e-5, 0.8)
     ax_l.grid(True, which="both", alpha=0.25)
     ax_l.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.8, frameon=True)
 
-    _plot_ber_u(ax_r, c54_fl, "#111111", "Float64 Reference", marker="x", ls="--")
-    _plot_ber_u(ax_r, c54_w16, "#2ca02c", "Fixed W=16 (Q2.14, round)", marker="o")
-    _plot_ber_u(ax_r, c54_w12, "#1f77b4", "Fixed W=12 (Q2.10, round)", marker="s")
-    _plot_ber_u(ax_r, c54_w10, "#ff7f0e", "Fixed W=10 (Q2.8, round)", marker="^")
-    _plot_ber_u(ax_r, c54_w10_trn, "#9467bd", "Fixed W=10 (Q2.8, trunc)", marker="v", ls="-.")
-    _plot_ber_u(ax_r, c54_w8, "#d62728", "Fixed W=8 (Q2.6, round)", marker="d")
+    ax_r.axhline(ucb_15, color="#777777", linestyle=":", linewidth=1.0, zorder=1)
+    _plot_ber_u(ax_r, c54_w8, "#d62728", "Fixed W=8 (Q2.6, round)", marker="d", ls="-", lw=1.9, ms=5.5, zorder=2, ub_dx=0.0)
+    _plot_ber_u(ax_r, c54_w10_trn, "#9467bd", "Fixed W=10 (Q2.8, trunc)", marker="P", ls="-.", lw=1.9, ms=6.0, zorder=3, ub_dx=+0.24)
+    _plot_ber_u(ax_r, c54_w10, "#ff7f0e", "Fixed W=10 (Q2.8, round \u2014 Selected)", marker="^", ls="-", lw=2.9, ms=6.4, alpha=0.86, zorder=4, ub_dx=+0.08)
+    _plot_ber_u(ax_r, c54_w12, "#1f77b4", "Fixed W=12 (Q2.10, round)", marker="s", mfc="none", mew=1.7, ls="-", lw=2.0, ms=7.6, alpha=0.88, zorder=5, ub_dx=-0.08)
+    _plot_ber_u(ax_r, c54_w16, "#2ca02c", "Fixed W=16 (Q2.14, round)", marker="o", mfc="none", mew=1.8, ls="--", lw=1.8, ms=8.8, zorder=6, ub_dx=-0.24)
+    _plot_ber_u(ax_r, c54_fl, "#111111", "Float64 Reference", marker="x", mew=1.8, ls=":", lw=1.8, ms=7.2, zorder=7, ub_dx=-0.40)
     ax_r.plot([], [], marker="v", linestyle="None", color="black", markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, label="Open triangle: 95% UCB (< 1.46e-4)")
     ax_r.set_title("54 Mbps 64-QAM R=3/4 (20,480 bits/SNR)")
     ax_r.set_xlabel("Active-Packet Time-Domain SNR (dB)")
     ax_r.set_ylabel("Effective End-to-End BER")
+    ax_r.set_xlim(12.5, 22.7)
     ax_r.set_ylim(7e-5, 0.8)
     ax_r.grid(True, which="both", alpha=0.25)
     ax_r.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.8, frameon=True)

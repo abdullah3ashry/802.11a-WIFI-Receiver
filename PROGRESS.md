@@ -136,7 +136,7 @@
   - [x] End-to-end 8-stage blind chain (`src/ofdm/receiver.py`) & all 7 required §5.1 system-level impairment tests + `500–670 kHz` boundary sweep (`fig10_phase2_system_tests.png`)
   - [x] Multi-rate & multi-channel BER vs. SNR curves (`50k–80k` bits/SNR) with exact 95% binomial upper confidence bounds at 0-error points (`fig11_phase2_ber_vs_snr.png`)
 - [x] **Milestone 6 — Fixed-Point Implementation & Evaluation (Phase III)** *(COMPLETE — `6/6` fixed-point tests passed; **`83/83` full suite**)*
-  - [x] Fixed-point (`Qm.n`) quantization of samples (`Q2.14`), correlators/accumulators (`Q10.14`), metrics/phase (`Q3.13`), NCO (`20-bit FCW + 10-bit LUT + Q2.14`), post-FFT eq (`Q4.12`) & LLRs (`Q8.8`)
+  - [x] Fixed-point (`Qm.n`) quantization of samples (`Q2.8` selected default / `W=10`), correlators/accumulators (`Q10.8`), metrics/phase (`Q3.7`), NCO (`20-bit FCW + 10-bit LUT + Q2.8`), post-FFT eq (`Q4.6`) & LLRs (`Q8.2`)
   - [x] Overflow/saturation/rounding analysis (`round` vs `trunc`, `saturate` vs `wrap`, pre-ADC AGC rescue) and fixed- vs. floating-point BER comparison (`fig14`, `fig15`)
 - [x] **Milestone 7 — Engineering Decision Matrix & Final Report Polish** *(COMPLETE)*
   - [x] Complete weighted Engineering Decision Matrix (25% of grade), Section 5.4 decision sweeps (`tests/test_decision_sweeps.py`, `fig13`), & full `docs/project_report.md` / `docs/learning_guide.md` polish
