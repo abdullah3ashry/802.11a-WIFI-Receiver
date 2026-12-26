@@ -3,7 +3,9 @@ Integrated IEEE 802.11a OFDM Baseband Receiver (Phase II).
 Reference: CIE 478 Project Specification, Section 5 (Receiver Integration &
 System-Level Testing).
 
-Wires all independently verified Phase I modules in end-to-end order:
+Wires all independently verified Phase I modules (plus optional Stage 0 AGC)
+in end-to-end order:
+  - Stage 0: Optional Automatic Gain Control (AGC)(src/ofdm/agc.py)
   - Stage 1: STF Packet Detection                (src/ofdm/sync.py)
   - Stage 2: STF Coarse CFO Est. & Compensation  (src/ofdm/sync.py)
   - Stage 3: LTF Packet Timing Acquisition       (src/ofdm/sync.py)
@@ -18,6 +20,7 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+from ofdm.agc import run_agc
 from ofdm.constants import (
     DATA_SUBCARRIERS,
     FS,
@@ -61,6 +64,11 @@ class ReceiverResult:
     Structured output of the integrated receiver capturing every stage's estimates
     so system-level tests can verify timing, CFO, channel, and payload recovery.
     """
+
+    # Stage 0: Automatic Gain Control (Optional Bonus)
+    agc_enabled: bool = True
+    agc_gain: float | None = None
+    agc_lock_idx: int | None = None
 
     # Stage 1: Packet Detection
     detected: bool = False
@@ -124,9 +132,14 @@ def receive_packet(
     cp_offset: int = N_CP,
     equalizer: str = "zf",
     soft_viterbi: bool = True,
+    enable_agc: bool = True,
+    agc_target_power: float = 0.0625,
+    agc_alpha: float = 0.125,
+    agc_mu: float = 0.25,
+    agc_freeze_on_detect: bool = True,
 ) -> ReceiverResult:
     """
-    Run the complete 8-stage IEEE 802.11a OFDM receiver on a complex baseband stream.
+    Run the complete 9-stage IEEE 802.11a OFDM receiver on a complex baseband stream.
 
     Parameters
     ----------
@@ -150,6 +163,18 @@ def receive_packet(
     soft_viterbi : bool, optional
         If True (default), use CSI-weighted soft max-log LLRs in Viterbi;
         if False, use hard bit slicing.
+    enable_agc : bool, optional
+        If True (default), apply Stage 0 Automatic Gain Control before STF
+        packet detection (`src/ofdm/agc.py`).
+    agc_target_power : float, optional
+        AGC target regulated output power (default: 0.0625 = -12 dBFS).
+    agc_alpha : float, optional
+        AGC causal EMA power-averaging factor (default: 0.125).
+    agc_mu : float, optional
+        AGC log-domain gain-update step size (default: 0.25).
+    agc_freeze_on_detect : bool, optional
+        If True (default), lock the AGC gain permanently at the exact causal
+        STF confirmation sample so LTF and DATA experience identical constant gain.
 
     Returns
     -------
@@ -170,10 +195,10 @@ def receive_packet(
     ):
         raise ValueError(f"cp_offset must be an integer in [0, {N_CP}].")
 
-    result = ReceiverResult()
+    result = ReceiverResult(agc_enabled=bool(enable_agc))
 
     # ------------------------------------------------------------------
-    # Stage 1: STF Packet Detection (Task 1)
+    # Stage 0 & Stage 1: Optional AGC + STF Packet Detection (Bonus + Task 1)
     # ------------------------------------------------------------------
     min_len = stf_window_len + N_STF_PERIOD + stf_min_plateau - 1
     if len(rx) < min_len:
@@ -182,25 +207,62 @@ def receive_packet(
         )
         return result
 
-    detected, stf_start_idx, _ = detect_packet(
-        rx,
-        window_len=stf_window_len,
-        threshold=stf_threshold,
-        min_plateau=stf_min_plateau,
-    )
-    result.detected = detected
-    result.stf_start_idx = stf_start_idx
+    if enable_agc:
+        agc_res = run_agc(
+            rx,
+            target_power=agc_target_power,
+            alpha=agc_alpha,
+            mu=agc_mu,
+        )
+        detected, stf_start_idx, _ = detect_packet(
+            agc_res.output,
+            window_len=stf_window_len,
+            threshold=stf_threshold,
+            min_plateau=stf_min_plateau,
+        )
+        result.detected = detected
+        result.stf_start_idx = stf_start_idx
 
-    if not detected or stf_start_idx is None:
-        result.error_reason = "no packet detected by STF plateau detector"
-        return result
+        if not detected or stf_start_idx is None:
+            result.agc_gain = agc_res.final_gain
+            result.error_reason = "no packet detected by STF plateau detector"
+            return result
+
+        if agc_freeze_on_detect:
+            confirm_idx = min(
+                len(rx) - 1,
+                stf_start_idx + stf_window_len + N_STF_PERIOD + stf_min_plateau - 1,
+            )
+            g_lock = float(agc_res.gain_profile[confirm_idx])
+            rx_proc = agc_res.output.copy()
+            rx_proc[confirm_idx:] = g_lock * rx[confirm_idx:]
+            result.agc_gain = g_lock
+            result.agc_lock_idx = confirm_idx
+        else:
+            rx_proc = agc_res.output
+            result.agc_gain = agc_res.final_gain
+            result.agc_lock_idx = None
+    else:
+        rx_proc = rx
+        detected, stf_start_idx, _ = detect_packet(
+            rx_proc,
+            window_len=stf_window_len,
+            threshold=stf_threshold,
+            min_plateau=stf_min_plateau,
+        )
+        result.detected = detected
+        result.stf_start_idx = stf_start_idx
+
+        if not detected or stf_start_idx is None:
+            result.error_reason = "no packet detected by STF plateau detector"
+            return result
 
     # ------------------------------------------------------------------
     # Stage 2: STF Coarse CFO Estimation & NCO Compensation (Task 2)
     # ------------------------------------------------------------------
     coarse_offset = 32
     coarse_avg_len = 32
-    p_stf, _, _, _ = stf_autocorrelation(rx, window_len=stf_window_len)
+    p_stf, _, _, _ = stf_autocorrelation(rx_proc, window_len=stf_window_len)
     if stf_start_idx + coarse_offset + coarse_avg_len > len(p_stf):
         result.error_reason = "signal too short for coarse CFO estimation"
         return result
@@ -213,7 +275,7 @@ def receive_packet(
         fs=fs,
     )
     result.coarse_cfo_hz = coarse_cfo_hz
-    rx_coarse = compensate_cfo(rx, coarse_cfo_hz, fs=fs)
+    rx_coarse = compensate_cfo(rx_proc, coarse_cfo_hz, fs=fs)
 
     # ------------------------------------------------------------------
     # Stage 3: LTF Packet Timing Acquisition (Task 3)
