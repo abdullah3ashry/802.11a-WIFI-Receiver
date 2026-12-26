@@ -110,7 +110,25 @@ To complete the Milestone 1 reference baseband transmitter, constellation mappin
 
 ## 3. Receiver Architecture
 
-*(To be populated as receiver pipeline modules are integrated: STF Packet Detection $\rightarrow$ Coarse CFO Estimation/Compensation $\rightarrow$ LTF Packet Timing $\rightarrow$ Fine CFO Estimation/Compensation $\rightarrow$ CP Symbol Timing $\rightarrow$ CP Removal & FFT $\rightarrow$ LTF Channel Estimation $\rightarrow$ Frequency-Domain Equalization $\rightarrow$ Subcarrier Demapping & Viterbi Decoding.)*
+The complete synchronized IEEE 802.11a OFDM receiver is organized as a modular 9-stage baseband chain implemented in floating-point ([`src/ofdm/receiver.py`](../src/ofdm/receiver.py)) and mirrored in configurable signed two's-complement `Qm.n` fixed-point arithmetic ([`src/ofdm/fixed_point.py`](../src/ofdm/fixed_point.py)):
+
+```text
+raw r[n] ─► [0. AGC (src/ofdm/agc.py)] ─► [ADC Q2.14] ─► [1. STF Plateau Detect]
+         ─► [2. Coarse CFO + NCO] ─► [3. Bounded LTF Timing] ─► [4. Fine CFO + NCO]
+         ─► [5. CP Removal & 64-pt FFT (float)] ─► [6. LTF H_hat[k] & sigma_n^2]
+         ─► [7. ZF/MMSE Eq. + 4-Pilot CPE + CP Check] ─► [8. Soft CSI Viterbi + Blind LFSR]
+```
+
+| Stage | Module | Key Signals / Parameters | Output Hand-Off |
+|---|---|---|---|
+| **0. Optional AGC** | `agc.py` (`run_agc`) | Causal EMA ($\alpha = 0.125$), log loop ($\mu = 0.25$), $P_{\text{target}} = 0.0625$, causal STF lock | Gain-regulated stream + constant `agc_gain` |
+| **1. STF Detection** | `sync.py` / `fixed_point.py` | $N = 16, L = 32, \gamma = 0.40, K = 16$, `energy_eps = 1e-12` | `detected`, `stf_start_idx`, `P(d)` |
+| **2. Coarse CFO & NCO** | `sync.py` / `fixed_point.py` | Reuses `P(d)` (`offset=32, avg_len=32`), $\pm 625\text{ kHz}$ range | `coarse_cfo_hz`, `rx_coarse` |
+| **3. LTF Timing** | `sync.py` / `fixed_point.py` | Bounded `[stf+100, stf+280)`, `dual_normalized` + `first_peak(0.4, 16)` | Sample-exact `t1_idx`, `t2_idx = t1+64` |
+| **4. Fine CFO & NCO** | `sync.py` / `fixed_point.py` | `T1`/`T2` lag-64 ($\pm 156.25\text{ kHz}$), 20-bit FCW + 10-bit LUT NCO | `fine_cfo_hz`, `total_cfo_hz`, `rx_fine` |
+| **5–6. FFT & Channel Est.** | `equalizer.py` | Matched `early_shift = 16 - cp_offset`, 64-pt FFT (float), 2-sym LTF avg | $\widehat{H}[k]$, $\widehat{\sigma}_n^2$ |
+| **7. Eq., CPE & CP Check** | `equalizer.py`, `sync.py` | ZF or MMSE, MRC 4-pilot tracking, post-$T_2$ `cp_sym_start_idx` check | Corrected 48 data symbols/OFDM sym |
+| **8. Viterbi & Descramble** | `decoder.py` | `|H|^2` CSI soft Max-Log LLRs, `terminated=True/False` $K=7$ Viterbi, 7-step LFSR | `rate_mbps`, `length_bytes`, `psdu` |
 
 ---
 
@@ -426,11 +444,74 @@ All seven required system-level impairment tests (plus a 4-tap multipath extensi
 3. **Negligible Synchronization Implementation Loss (`< 0.3 dB`):** Comparing `24 Mbps` Full Blind RX directly against the genie-aided `24 Mbps` Ideal-Sync reference confirms that blind STF detection, coarse+fine CFO cancellation, LTF timing, and 4-pilot tracking add less than `0.3 dB` SNR loss across the entire waterfall (`1.18e-3` vs. `5.40e-4` at `10 dB`, both reaching `0` errors by `12 dB`).
 4. **Multipath Frequency-Selectivity & Rayleigh Fading (Right):** At `12 Mbps`, the fixed 4-tap multipath channel adds `~1.5 dB` SNR penalty relative to flat AWGN (reaching `0` errors by `10 dB` vs. `8 dB`), while the random 5-tap `50 ns` Rayleigh NLOS channel exhibits the expected shallower fading slope (`~8 dB` penalty at `BER = 10^-3`) because individual deep-fade realizations drop instantaneous SNR — yet `ZF + |H|^2` CSI soft Viterbi exploits subcarrier frequency diversity across the 48 interleaved tones and reaches `0 / 80,000` errors (`< 3.74e-5` at 95% confidence) by `16 dB`.
 
+### 5.4 Comprehensive Decision-Variable Parameter Sweeps (`tests/test_decision_sweeps.py`)
+
+Every remaining design parameter not covered by the earlier Task 1–6 sweeps was independently swept and verified in [`tests/test_decision_sweeps.py`](../tests/test_decision_sweeps.py) (`7/7` passed) and [`fig13_decision_variable_sweeps.png`](figures/fig13_decision_variable_sweeps.png):
+
+| Decision Variable | Swept Range | Key Quantitative Result | Selected Value |
+|---|---|---|---|
+| **Coarse CFO `offset`** | `{0, 8, 16, 32, 48, 64, 80, 96, 112}` | `offset=0` suffers rising-edge noise (`10.32 kHz` @ 6 dB, `7.53 kHz` @ 10 dB); `offset=112` spills into $\text{GI}_2$ (`18.43 kHz` @ 6 dB, `8.14 kHz` @ 10 dB); flat floor across `32..64` (`8.28–8.75 kHz` @ 6 dB, `5.07–5.47 kHz` @ 10 dB). | **`offset = 32`** |
+| **LTF `first_peak_ratio`** | `{0.15, 0.25, 0.40, 0.55, 0.70, 0.85, 1.00}` | Over 250 50 ns Rayleigh NLOS draws @ 10 dB: `0.15` leaks `6.0%` early false triggers; `1.00` (`argmax`) drops to `69.2%` exact $T_1$; `0.40` achieves `86.4%` exact $T_1$ with **`0.0%` early triggers**. | **`0.40`** |
+| **LTF `first_peak_lookback`** | `{0, 4, 8, 16, 32, 64}` | On 2-tap delayed NLOS `[0.62, 0.25j, 0.80, 0.20]`: `lb=0` misses `+2` late; `lb in {4, 8, 16, 32}` hits `0` error; **`lb=64` fails (`-62` samples)** by hitting the $\text{GI}_2$ partial-overlap sidelobe. | **`16` (`N_CP`)** |
+| **LTF Search Window** | `[+195, +205)` vs `[+100, +280)` vs `[0, max)` | Unbounded search locks onto a fake pre-packet LTF (`index 20`); `[+195, +205)` misses early STF triggers; `[+100, +280)` locks `25/25` across `4–20 dB`. | **`[stf+100, stf+280)`** |
+| **Correlator `energy_eps`** | `{1e-18, 1e-12, 1e-6, 1e-2, 1.0}` | `1.0` suppresses nominal packets (`E1 ≈ 0.406`); `1e-18` passes `-140 dB` numerical noise; `1e-12` passes `-40 dB` packets while zeroing `1e-7` residual. | **`1e-12`** |
+| **Integrated `cp_offset`** | `{0, 2, 4, 6, 8, 10, 12, 14, 16}` (54 Mbps NLOS, $D=8$) | With `+4` late LTF lock, `0` hits post-cursor ISI (`BER = 0.0502`), `14–16` hit pre-cursor ISI (`0.1674–0.3595`), and **`[4, 12]` sits on the zero-ISI floor (`<= 1e-4`)**. | **`16` default; `8–12` NLOS backoff** |
+| **Equalizer & Viterbi Mode** | `{ZF, MMSE} x {Soft CSI, Hard}` + MRC Pilots | On `h=[1, -0.92]` @ 14 dB (`24 Mbps`): `ZF/MMSE + CSI Soft` hit `< 1e-4` BER vs `0.0716–0.0796` Hard; MRC pilot weights `|H_p|^2` cut faded-pilot phase RMSE `> 2x`. | **`ZF + |H|^2 Soft` (or `MMSE + Soft`) + MRC** |
+
+![Figure 13: Decision-Variable Parameter Sweeps Across Coarse CFO, LTF First-Peak, NLOS CP Backoff, and Equalizer Modes](figures/fig13_decision_variable_sweeps.png)
+
+*Figure 13 Explanation:* Top-left maps the U-shaped coarse CFO `offset` curve between pre-packet rising-edge noise (`offset=0`) and LTF $\text{GI}_2$ spillover (`offset=112`). Top-right confirms `first_peak_ratio = 0.40` captures `86.4%` exact first-path locks on $50\text{ ns}$ Rayleigh NLOS channels with `0.0%` early false triggers. Bottom-left verifies the two-sided `[4, 12]` ISI-free `cp_offset` plateau on 54 Mbps 64-QAM under late-locked NLOS multipath. Bottom-right demonstrates `~4 dB` gain for CSI-weighted soft Viterbi (`ZF`/`MMSE`) over hard-decision Viterbi under a deep spectral notch.
+
 ---
 
 ## 6. Phase III: Fixed-Point Implementation and Evaluation
 
-*(To be populated with `Qm.n` word-length specifications, rounding/overflow strategies, quantization error analysis, NCO evaluation, and fixed- vs. floating-point BER comparison.)*
+The receiver synchronization and integration datapath is converted from IEEE-754 `float64` to configurable signed two's-complement `Qm.n` fixed-point arithmetic in [`src/ofdm/fixed_point.py`](../src/ofdm/fixed_point.py) (`receive_packet_fixed()` and mirrored `*_fixed()` primitives), verified in [`tests/test_fixed_point.py`](../tests/test_fixed_point.py) (`6/6` passed). Per CIE 478 Section 6, the algorithmic flow matches `src/ofdm/sync.py` and `src/ofdm/receiver.py` directly aside from explicit `Qm.n` register quantization, while the 64-point FFT inside `remove_cp_and_fft` and `estimate_channel_ltf` remains floating-point.
+
+### 6.1 Numerical Formats, Guard Bits, Rounding & Overflow Strategy (`FixedPointConfig`)
+
+| Register / Datapath Stage | Default Format | Total Width $W$ | Representable Range | LSB $\Delta$ | Analytical Justification |
+|---|---|---:|---|---:|---|
+| **ADC / I/Q Samples & LTF Ref** (`sample_fmt`) | `Q2.14` | 16 bits | $[-2.0,\ +1.999939]$ | $6.10\times 10^{-5}$ | With AGC regulating $P_{\text{target}} = 0.0625$ ($\sigma = 0.25$), `[-2, +2)` gives `18.1 dB` headroom ($8\sigma$) against OFDM PAPR peaks while achieving `88.84 dB` SQNR (`Q2.14`). |
+| **Correlator & MAC Accumulators** (`acc_fmt`) | `Q10.14` | 24 bits | $[-512.0,\ +511.999939]$ | $6.10\times 10^{-5}$ | Products of `Q2` inputs peak below `4`; summing up to $64$ taps (`LTF`, `avg_len=32`) adds $\log_2(64) = 6$ bits of word growth (`<= 256`), so `m=10` (8 guard bits) guarantees `0` MAC overflows. |
+| **Normalized Sync Metrics** (`metric_fmt`) | `Q3.13` | 16 bits | $[-4.0,\ +3.999878]$ | $1.22\times 10^{-4}$ | `M(d)` lies in `[0, 1]`, while `dual_normalized` LTF score `M[d]+M[d+64]` reaches **`2.0`**—which would clip `Q2.14` (`max=1.9999`) but fits cleanly inside `Q3.13`. |
+| **CFO & CPE Phase Angles** (`phase_fmt`) | `Q3.13` | 16 bits | $[-4.0,\ +3.999878]$ | $1.22\times 10^{-4}$ | `arg(...)` spans $(-\pi, +\pi] \approx \pm 3.1416\text{ rad}$; `Q2.14` clips any coarse CFO $> 397.9\text{ kHz}$ (verified at $+550\text{ kHz}$ in `test_fixed_point.py`), whereas `Q3.13` covers all angles with `0` clipping. |
+| **NCO Phase Acc. / LUT / Phasor** | `20-bit FCW` + `10-bit LUT` + `Q2.14` | 20 / 10 / 16 | $\phi \in [0, 2\pi)$; phasor $[-2, +2)$ | $19.07\text{ Hz}$ / $6.10\times 10^{-5}$ | `20-bit` FCW gives $20\text{ MHz} / 2^{20} = 19.07\text{ Hz}$ resolution; `1024`-entry LUT + `Q2.14` (holds exact $\pm 1.0$, avoiding `Q1.15` `+1.0` overflow) yields `4.16e-4` RMS error (`-67.6 dB`). |
+| **Post-FFT Eq. & Channel $\widehat{H}[k]$** (`eq_fmt`) | `Q4.12` | 16 bits | $[-8.0,\ +7.999756]$ | $2.44\times 10^{-4}$ | Absorbs AGC-scaled `|H[k]| ≈ 2.22` plus multipath constructive peaks (`<= 6.5`) and `64-QAM` symbols without saturation. |
+| **Soft Demapper LLRs** (`llr_fmt`) | `Q8.8` | 16 bits | $[-128.0,\ +127.996]$ | $3.91\times 10^{-3}$ | With AGC scaling `|H|^2 ≈ 4.92`, outer `64-QAM` PAM-8 metrics reach `16 * 4.92 = 78.8` (up to `~110` in noise)—overflowing `Q6.10` (`[-32, +32)`), whereas `Q8.8` records `0` overflows. |
+
+- **Rounding (`round` vs. `trunc`):** Convergent round-to-nearest (`np.rint`) achieves zero mean quantization error and tracks the theoretical $+6.02\text{ dB/bit}$ SQNR curve exactly (`28.66 -> 52.75 -> 76.81 -> 88.84 dB` for $n \in \{4, 8, 12, 14\}$), whereas two's-complement truncation (`trunc`) injects a $-\Delta / 2$ DC bias and loses $\approx 6\text{ dB}$ SQNR across all bit widths (`22.61 -> 46.81 -> 70.82 -> 82.91 dB`, `fig14` Panel A).
+- **Overflow Handling (`saturate` vs. `wrap`):** Saturation clamps out-of-range values to `[min_val, max_val]` (preserving sign and strong LLR magnitude), whereas wrap-around inverts sign abruptly (e.g., `+2.25` wraps modulo `4.0` to `-1.75` in `Q2.6`). In a 10-bit receiver without AGC (`fig14` Panel D), `+15 dB` gain saturates cleanly (`100%` recovery) under `saturate` but collapses to `0%` under `wrap`, while **pre-ADC AGC (`agc_pre_adc=True`) eliminates all ADC overflows and restores `100%` 54 Mbps recovery from `-40 dB` to `+25 dB` even with 10-bit `wrap`!**
+
+### 6.2 Synchronization, CFO, and End-to-End BER Parity vs. Floating-Point
+
+1. **Synchronization Metrics & CFO Parity (`fig14` Panels B–C):**
+   - Across word lengths $W \in \{6, 8, 10, 12, 14, 16\}$ (`test_fixed_point.py` & `fig14`), normalized STF metric MAE drops from `1.21e-1` (`W=6`) to `1.42e-2` (`W=10`), `5.23e-3` (`W=12`), and **`2.93e-4` (`W=16`)**; LTF MAE drops from `1.47e-1` (`W=6`) to `7.96e-3` (`W=10`), `7.58e-4` (`W=12`), and **`3.42e-5` (`W=16`)**.
+   - Total blind CFO discrepancy vs. `float64` drops from `2,899.6 Hz` (`W=6`) to `208.9 Hz` (`W=8..10`), `14.6 Hz` (`W=12..14`), and **`63.2 Hz` (`W=16` with 10-bit NCO LUT)** (`< 0.03%` of `240 kHz`).
+   - Across **all 7 CIE 478 §5.1 system-level tests (`T1`–`T7`)**, `receive_packet_fixed` (`W=16`) achieves **100% PSDU parity**, **0-sample `T1`/CP timing difference vs. float**, `0` overflows across all registers, and reproduces the `+660 kHz` wrap-around failure cleanly.
+2. **Float vs. Fixed-Point BER vs. SNR (`fig15`, `20,480` bits/SNR, `d0=160`, `CFO=+240 kHz`):**
+
+| Mode & Rate | Config | Low/Mid-Slope SNR | Waterfall Knee SNR | Zero-Error SNR (`< 1.46e-4` 95% UCB) | Implementation Loss vs. Float64 |
+|---|---|---:|---:|---:|---|
+| **12 Mbps QPSK $R=1/2$** | **Float64 Ref** | `3 dB: 1.109e-1` | `5 dB: 3.467e-3` | **`6 dB`** | Baseline (`0.0 dB`) |
+| | **Fixed `W=16`** (`Q2.14`) | `3 dB: 1.111e-1` | `5 dB: 3.467e-3` | **`6 dB`** | **`< 0.02 dB`** (virtually identical) |
+| | **Fixed `W=10`** (`Q2.8`) | `3 dB: 1.008e-1` | `5 dB: 3.467e-3` | **`6 dB`** | **`< 0.05 dB`** |
+| | **Fixed `W=8`** (`Q2.6`) | `4 dB: 2.910e-2` | `6 dB: 6.836e-4` | **`8 dB`** | `~0.7 dB` quantization floor tail |
+| | **Fixed `W=6`** (`Q2.4`) | `4 dB: 4.350e-1` | `10 dB: 5.000e-1` | *Never* | Fails (insufficient dynamic range/SQNR) |
+| **54 Mbps 64-QAM $R=3/4$** | **Float64 Ref** | `16 dB: 9.136e-2` | `18 dB: 3.467e-3` | **`20 dB`** | Baseline (`0.0 dB`) |
+| | **Fixed `W=16`** (`Q2.14`, round) | `16 dB: 9.067e-2` | `18 dB: 3.906e-3` | **`20 dB`** | **`< 0.05 dB`** |
+| | **Fixed `W=12`** (`Q2.10`, round) | `16 dB: 8.896e-2` | `18 dB: 5.518e-3` | **`20 dB`** | **`< 0.1 dB`** |
+| | **Fixed `W=10`** (`Q2.8`, round) | `16 dB: 1.061e-1` | `18 dB: 4.004e-3` | **`20 dB`** | `~0.1–0.2 dB` |
+| | **Fixed `W=10`** (`Q2.8`, trunc) | `16 dB: 1.181e-1` | `18 dB: 5.225e-3` | **`20 dB`** | `~0.35 dB` (`trunc` bias penalty vs `round`) |
+| | **Fixed `W=8`** (`Q2.6`, round) | `16 dB: 1.564e-1` | `18 dB: 1.553e-2` | **`> 22 dB`** (`22 dB: 1.953e-4`) | `~1.0–1.5 dB` (unusable error tail on 64-QAM) |
+
+![Figure 14: Phase III Fixed-Point Quantization SQNR, Sync Metric Parity, NCO LUT Sweep, and Pre-ADC AGC Rescue](figures/fig14_fixed_point_quantization_and_sync.png)
+
+*Figure 14 Explanation:* Top-left confirms the exact $+6.02\text{ dB/bit}$ SQNR law and $6\text{ dB}$ rounding advantage over truncation. Top-right shows STF/LTF metric MAE and CFO deviation shrinking monotonically toward `float64` across $W = 6 \dots 16$. Bottom-left verifies $B_{\text{lut}} = 10$ bits (`1024` entries) reaches the `W=12` quantization floor and keeps `W=16` NCO RMS error at `4.16e-4` (`-67.6 dB`). Bottom-right proves that without AGC a 10-bit ADC clips/wraps at `+15..+25 dB` and starves below `-20 dB`, whereas pre-ADC AGC yields `100%` recovery across the entire range even with wrap overflow.
+
+![Figure 15: Phase III Floating-Point vs. Fixed-Point BER Comparison (12 Mbps QPSK & 54 Mbps 64-QAM)](figures/fig15_fixed_point_vs_float_ber.png)
+
+*Figure 15 Explanation:* Left (`12 Mbps`): `W=16` and `W=10` track `Float64` indistinguishably into `< 1.46e-4` (95% UCB) at `6 dB`, `W=8` trails slightly (`6 dB: 6.84e-4`), and `W=6` collapses to `~0.50` BER. Right (`54 Mbps` 64-QAM): `W=16` and `W=12` match `Float64` within `< 0.1 dB`, `W=10` truncation lags `W=10` rounding by `~0.2–0.3 dB`, and `W=8` incurs `> 1 dB` implementation loss with residual bit errors (`1.95e-4`) persisting at `22 dB`. Consequently, **`W = 16` (`Q2.14` datapath, `Q10.14` MACs, `Q3.13` phase/metric, `Q8.8` LLR)** provides lossless float parity, while **`W = 12`** is the minimum viable low-power alternative for 64-QAM.
 
 ---
 
@@ -467,3 +548,28 @@ All seven required system-level impairment tests (plus a 4-tap multipath extensi
 | **Integrated FFT/LTF Backoff Alignment (`cp_offset`)** | (1) Hardcode `cp_offset = 16` only; (2) Configurable `cp_offset` $\in [0, 16]$ applied identically to LTF $\text{GI}_2$ and OFDM CP | Multipath timing-slip robustness (High), phase-ramp cancellation (High), simplicity (High) | **Configurable `cp_offset` (`16` default) with matched `early_shift = 16 - cp_offset` on LTF** | Keeps zero-phase default at `cp_offset = 16` while letting `cp_offset < 16` absorb small early/late timing slips automatically inside $\widehat{H}[k]$ without an explicit phase-slope corrector (`test_receiver_options_and_ber_upper_bound`). |
 | **`SIGNAL` Header Failure Policy & BER Accounting** | (1) Decode `DATA` with guessed defaults; (2) Abort cleanly (`signal_valid = False`) and count missed/invalid packets as `50%` bit errors in end-to-end BER | Receiver robustness (High), unbiased low-SNR BER reporting (High) | **Fail-fast abort on invalid `SIGNAL` + `50%` bit-error accounting in §5.2 BER** | Prevents decoding random noise when `RATE`/`LENGTH` are corrupted and avoids artificially optimistic low-SNR BER from silently dropping failed packets (`fig11_phase2_ber_vs_snr`). |
 | **Zero-Error BER Confidence Reporting** | (1) Report `BER = 0` or omit point from log plot; (2) Report exact one-sided 95% binomial upper bound `1 - 0.05^(1/N)` | Statistical rigor (High), compliance with CIE 478 §5.2 (High) | **Exact 95% binomial UCB (`ber_upper_bound(N, 0.95)`) plotted as open `▼`** | Quantifies statistical certainty rigorously (`< 5.99e-5` at `50,000` bits; `< 3.74e-5` at `80,000` bits) instead of making unsupported zero-BER claims (`fig11_phase2_ber_vs_snr`). |
+| **AGC Power Estimation & Loop Law** *(Bonus §10)* | (1) Sliding window + linear power-error loop; (2) Causal EMA (`alpha=0.125`) + log-domain dB loop (`mu=0.25`, `min_power=1e-16` squelch) | Convergence speed & scale invariance (High), silence stability (High), hardware cost (Medium) | **Causal EMA (`alpha=0.125`) + log-domain loop (`mu=0.25`) + squelch** | Linear loop stalls at `-40 dB` and slams `min_gain` at `+30 dB`; log loop settles within `±0.05 dB` across `-60..+40 dB` in `< 25` samples and rescues `-120 dB` (`80%` PSR) where raw detector fails (`fig12`). |
+| **AGC Target Power & Gain-Freeze Timing** *(Bonus §10)* | (1) Target `0.5` (`-3 dBFS`) & free-running AGC; (2) Target `0.0625` (`-12 dBFS`) + causal STF-confirmation freeze (`confirm_idx`) | OFDM PAPR clipping headroom (High), LTF/QAM amplitude stability (High) | **`target_power = 0.0625` + freeze at STF `confirm_idx`** | `-12 dBFS` leaves `12 dB` crest-factor headroom for 64-QAM/OFDM peaks (`0` ADC overflows); freezing on STF confirmation eliminates `5.3–6.9 dB` p-p DATA gain ripple across LTF and QAM symbols (`fig12`). |
+| **Coarse CFO Start `offset` & LTF `first_peak` Bounds** | `offset` $\in [0, 112]$; `first_peak_ratio` $\in [0.15, 1.0]$; `lookback` $\in [0, 64]$; `energy_eps` $\in [10^{-18}, 1]$ | Noise/$\text{GI}_2$ margin (High), NLOS $T_1$ rate vs early triggers (High) | **`offset=32`, `ratio=0.40`, `lookback=16`, `energy_eps=1e-12`** | Avoids rising-edge (`10.3 kHz`) and $\text{GI}_2$ spillover (`18.4 kHz`), holds `86.4%` NLOS $T_1$ lock with `0.0%` early triggers, avoids `-62` sample $\text{GI}_2$ false locks seen at `lb=64`, and blocks `1e-7` numerical noise (`fig13`). |
+| **Fixed-Point Datapath & MAC Word Lengths** *(Phase III)* | Uniform `W` $\in \{6, 8, 10, 12, 16\}$ with `Q2.14` samples & `Q10.14` (`24-bit`) MAC accumulators | Float-vs-fixed BER loss (High), zero MAC/phase/LLR overflow (High), hardware area (Medium) | **`W=16` (`Q2.14` samples, `Q10.14` MACs, `Q3.13` metric/phase, `Q8.8` LLR)** | `W=6` fails (`0.50` BER); `W=8` loses `~1.0–1.5 dB` on 64-QAM; `W=12` fits `< 0.1 dB`; `W=16` achieves `< 0.05 dB` loss, `2.93e-4` STF MAE, `0` overflows (`Q3.13` avoids `Q2.14` phase clipping; `Q8.8` avoids `Q6.10` LLR wrap) (`fig14`, `fig15`). |
+| **Fixed-Point NCO & Arithmetic Policy** *(Phase III)* | `trunc` vs `round`; `wrap` vs `saturate`; LUT width `4..14` bits | SQNR / BER bias (High), overflow safety (High), ROM size (Medium) | **`round` + `saturate` + 20-bit FCW + 10-bit LUT (`Q2.14`)** | `round` yields `+6 dB` SQNR over `trunc` (`0.2–0.3 dB` BER gain at 10-bit 64-QAM); `saturate` prevents `+2.25 -> -1.75` sign flips; `10-bit` LUT (`1024` entries) gives `-67.6 dB` NCO RMS error (`4.16e-4`) (`fig14`, `fig15`). |
+
+---
+
+## 8. Optional Bonus Task: Automatic Gain Control (`src/ofdm/agc.py`)
+
+To satisfy CIE 478 Section 10 (+2 bonus marks), a causal Automatic Gain Control front-end was implemented in [`src/ofdm/agc.py`](../src/ofdm/agc.py) (`update_agc_step()`, `run_agc()`, `AgcResult`) and integrated as **Stage 0** ahead of STF detection in [`src/ofdm/receiver.py`](../src/ofdm/receiver.py) (`enable_agc=True` default) and [`src/ofdm/fixed_point.py`](../src/ofdm/fixed_point.py), verified across 5 independent/integrated tests in [`tests/test_agc.py`](../tests/test_agc.py) (`5/5` passed).
+
+- **Signal Power Estimation & Gain Adjustment Law:**
+  $$P_{\text{in}}[n] = (1 - \alpha)\,P_{\text{in}}[n - 1] + \alpha\,|r[n]|^2 \quad (\alpha = 0.125), \qquad \widehat{P}_{\text{out}}[n] = g[n]^2\,P_{\text{in}}[n]$$
+  $$\ln g[n+1] = \ln g[n] + \frac{\mu}{2}\,\ln\!\left(\frac{P_{\text{target}}}{\widehat{P}_{\text{out}}[n]}\right) \quad (\mu = 0.25,\ P_{\text{target}} = 0.0625 = -12\text{ dBFS})$$
+  - *Squelch / Zero-Input Safety (`min_power = 1e-16`):* When $|r[n]|^2 < 10^{-16}$, gain and EMA state freeze completely, preventing infinite gain windup on digital silence while waking immediately (`new_p_in = |r[n]|^2`) on packet arrival.
+  - *Causal STF-Confirmation Gain Freeze:* Upon STF plateau confirmation at `confirm_idx = stf_start + L + N + K - 1`, Stage 0 locks `g[n] = g[confirm_idx]` for all remaining samples (`LTF`, `SIGNAL`, `DATA`), guaranteeing identical linear channel gain across $\widehat{H}[k]$ estimation and 64-QAM constellations.
+- **Verification Summary (`fig12_agc_verification.png`):**
+  1. **Scale-Invariant Convergence (`-60..+40 dB`):** Output power settles within **`±0.046 dB`** of `-12 dBFS` before LTF across the entire 100 dB input sweep (`fig12` Panel A).
+  2. **Multi-Step Log vs. Linear Loop (`-25 -> +20 -> -15 dB`):** The log loop tracks all 45 dB upward and 35 dB downward steps smoothly (`< 25` samples), whereas the linear loop stalls at `-40 dB` and slams to `min_gain = 1e-3` on `+30 dB` (`fig12` Panel B).
+  3. **160 dB Integrated Rescue & Non-Disruption (`54 Mbps` 64-QAM, 4-tap multipath, `+240 kHz` CFO, `22 dB` AWGN):** Achieves `100%` PSDU recovery from `-100 dB` to `+40 dB`, rescues **`80%`** of packets at **`-120 dB`** where `enable_agc=False` drops to **`0%`** below `energy_eps = 1e-12` (`fig12` Panel D), and yields `0` false alarms across `200` noise-only frames.
+
+![Figure 12 (Bonus): AGC Scale-Invariant Regulation, Log vs. Linear Step Response, mu Trade-Off, and 160 dB Receiver Integration](figures/fig12_agc_verification.png)
+
+*Figure 12 Explanation:* Top-left shows identical `< 20`-sample settling across 100 dB of input scaling (`±0.046 dB` LTF error). Top-right contrasts smooth log-domain step tracking against linear-loop collapse/stalling. Bottom-left plots the $\mu$ convergence-vs-ripple trade-off justifying $\mu = 0.25$ paired with STF-confirmation gain freezing. Bottom-right proves non-disruption across `-100..+40 dB` and rescue of `-120 dB` packets below `energy_eps`.

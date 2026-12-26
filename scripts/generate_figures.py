@@ -3,6 +3,7 @@ Generate publication-grade figures for docs/project_report.md.
 Run from project root: .\\.venv\\Scripts\\python.exe scripts\\generate_figures.py
 """
 
+import argparse
 import os
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from matplotlib.ticker import FixedFormatter, FixedLocator
 import numpy as np
 
 import math
+from ofdm.agc import run_agc
 from ofdm.channel import (
     apply_awgn,
     apply_cfo,
@@ -58,6 +60,20 @@ from ofdm.equalizer import (
     estimate_channel_ltf,
     remove_cp_and_fft,
     track_pilot_phase,
+)
+from ofdm.fixed_point import (
+    FixedPointConfig,
+    QFormat,
+    QuantStats,
+    acquire_ltf_timing_fixed,
+    compensate_cfo_fixed,
+    detect_packet_fixed,
+    estimate_coarse_cfo_fixed,
+    estimate_fine_cfo_fixed,
+    ltf_cross_correlation_fixed,
+    quantize,
+    receive_packet_fixed,
+    stf_autocorrelation_fixed,
 )
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
 from ofdm.receiver import ber_upper_bound, receive_packet
@@ -2413,104 +2429,737 @@ def make_phase2_ber_figure(out_path: Path) -> dict:
     }
 
 
+def make_agc_verification_figure(out_path: Path) -> dict:
+    """Render Bonus Task (§10) AGC verification across 120 dB dynamic range and step transients."""
+    payload = b"CIE478-AGC-FIG12-VERIFICATION!!" * 2
+    pkt = generate_packet(payload, rate_mbps=54, scrambler_seed=0b1101011)
+    d0 = 140
+    target = 0.0625
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.6))
+    fig.suptitle(
+        "Optional Bonus (§10): Automatic Gain Control (AGC) Convergence, Loop Dynamics & 120 dB Integration",
+        fontsize=11.8,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Panel A: Settling envelope across -60 dB to +40 dB inputs
+    ax = axes[0, 0]
+    scale_summary = {}
+    colors_a = {-60: "#1f77b4", -20: "#2ca02c", 0: "#7f7f7f", 20: "#ff7f0e", 40: "#d62728"}
+    for sc in (-60, -20, 0, 20, 40):
+        lin = 10.0 ** (sc / 20.0)
+        rx = apply_timing_offset(apply_gain(pkt, lin), leading_zeros=d0, trailing_zeros=40)
+        res = run_agc(rx, target_power=target, alpha=0.125, mu=0.25)
+        p_db = 10.0 * np.log10(np.maximum(res.power_profile[d0 : d0 + 260], 1e-12) / target)
+        ax.plot(np.arange(260), p_db, label=f"Input {sc:+d} dB", color=colors_a[sc], linewidth=1.7)
+        p_ltf = float(np.mean(np.abs(res.output[d0 + 192 : d0 + 320]) ** 2))
+        scale_summary[sc] = 10.0 * np.log10(p_ltf / target)
+    ax.axhline(0.0, color="black", linestyle="--", linewidth=1.1, label="Target (-12 dBFS)")
+    ax.axvline(160, color="#555555", linestyle=":", linewidth=1.1)
+    ax.text(163, -8.5, "LTF\nstarts", fontsize=8, color="#444444")
+    ax.set_title("A. Scale-Invariant Power Regulation (-60 to +40 dB)")
+    ax.set_xlabel("Samples After Packet Arrival (n - d0)")
+    ax.set_ylabel("Output Power Error (dB vs Target)")
+    ax.set_ylim(-10.0, 10.0)
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="lower right", fontsize=7.6, ncol=2)
+
+    # Panel B: Multi-step envelope response: Log loop vs Linear loop
+    ax = axes[0, 1]
+    rng = np.random.default_rng(77)
+    unit = (rng.standard_normal(450) + 1j * rng.standard_normal(450)) / np.sqrt(2.0)
+    env = np.empty(450, dtype=np.float64)
+    env[:150] = 10.0 ** (-25.0 / 20.0)
+    env[150:300] = 10.0 ** (20.0 / 20.0)
+    env[300:] = 10.0 ** (-15.0 / 20.0)
+    step_sig = unit * env
+    res_log = run_agc(step_sig, target_power=target, alpha=0.125, mu=0.25, loop_mode="log")
+    res_lin = run_agc(step_sig, target_power=target, alpha=0.125, mu=0.25, loop_mode="linear")
+    ax.plot(10.0 * np.log10(np.maximum(res_log.power_profile, 1e-12)), color="#1f77b4", linewidth=1.8, label="Log-domain loop (selected)")
+    ax.plot(10.0 * np.log10(np.maximum(res_lin.power_profile, 1e-12)), color="#d62728", linestyle="--", linewidth=1.5, label="Linear power-error loop")
+    ax.axhline(10.0 * np.log10(target), color="black", linestyle=":", linewidth=1.1, label="Target (-12.0 dBFS)")
+    ax.set_title("B. Multi-Step Transient (-25 -> +20 -> -15 dB)")
+    ax.set_xlabel("Sample Index n")
+    ax.set_ylabel("Estimated Output Power (dBFS)")
+    ax.set_ylim(-38.0, 22.0)
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="upper right", fontsize=8)
+
+    # Panel C: Step-size mu sweep (settling speed vs steady-state DATA gain ripple)
+    ax = axes[1, 0]
+    rx_01 = apply_timing_offset(apply_gain(pkt, 0.01), leading_zeros=d0, trailing_zeros=40)
+    mu_vals = [0.05, 0.10, 0.25, 0.50, 0.75]
+    early_err_db = []
+    data_ripple_db = []
+    for mu in mu_vals:
+        r_m = run_agc(rx_01, target_power=target, alpha=0.125, mu=mu)
+        p_e = float(np.mean(np.abs(r_m.output[d0 + 4 : d0 + 24]) ** 2))
+        early_err_db.append(abs(10.0 * np.log10(p_e / target)))
+        g_data = r_m.gain_profile[d0 + 360 : d0 + 600]
+        data_ripple_db.append(20.0 * np.log10(np.max(g_data) / np.min(g_data)))
+    ax_c2 = ax.twinx()
+    l1 = ax.plot(mu_vals, early_err_db, "o-", color="#1f77b4", linewidth=1.9, label="Early STF Error |dB| (n=4..24)")
+    l2 = ax_c2.plot(mu_vals, data_ripple_db, "s--", color="#d62728", linewidth=1.8, label="Unfrozen DATA Gain Ripple (dB p-p)")
+    ax.axvline(0.25, color="#2ca02c", linestyle=":", linewidth=1.5, label="Selected mu = 0.25 (+STF freeze)")
+    ax.set_title("C. Loop Step Size mu Trade-Off (Speed vs Gain Ripple)")
+    ax.set_xlabel("AGC Loop Step Size mu")
+    ax.set_ylabel("Early Settling Error (dB)", color="#1f77b4")
+    ax_c2.set_ylabel("Unfrozen DATA Gain Ripple (dB)", color="#d62728")
+    ax.grid(True, alpha=0.25)
+    lines = l1 + l2 + [ax.lines[-1]]
+    ax.legend(lines, [ln.get_label() for ln in lines], loc="upper center", fontsize=7.6)
+
+    # Panel D: Integrated 54 Mbps 64-QAM Recovery across -120 dB .. +40 dB (AGC ON vs OFF)
+    ax = axes[1, 1]
+    taps = np.array([0.82, 0.42 * np.exp(-0.7j), 0.25 * np.exp(1.1j), 0.12])
+    taps /= np.linalg.norm(taps)
+    pkt_mp = apply_multipath(pkt, taps)
+    scales_db = [-120, -100, -80, -40, 0, 20, 40]
+    psr_on, psr_off = [], []
+    for s_db in scales_db:
+        lin = 10.0 ** (s_db / 20.0)
+        sc = apply_gain(pkt_mp, lin)
+        p_s = float(np.mean(np.abs(sc) ** 2))
+        ok_on, ok_off = 0, 0
+        for tr in range(5):
+            rx_t = apply_awgn(
+                apply_cfo(apply_timing_offset(sc, leading_zeros=160, trailing_zeros=80), 240_000.0),
+                snr_db=22.0,
+                rng=np.random.default_rng(9100 + s_db * 10 + tr),
+                signal_power=p_s,
+            )
+            if receive_packet(rx_t, enable_agc=True).psdu == payload:
+                ok_on += 1
+            if receive_packet(rx_t, enable_agc=False).psdu == payload:
+                ok_off += 1
+        psr_on.append(100.0 * ok_on / 5.0)
+        psr_off.append(100.0 * ok_off / 5.0)
+
+    x_pos = np.arange(len(scales_db))
+    w_bar = 0.36
+    ax.bar(x_pos - w_bar / 2, psr_off, width=w_bar, color="#aaaaaa", edgecolor="black", label="AGC Disabled (float64)")
+    ax.bar(x_pos + w_bar / 2, psr_on, width=w_bar, color="#2ca02c", edgecolor="black", label="AGC Enabled (Stage 0 + Freeze)")
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels([f"{s:+d}" for s in scales_db])
+    ax.set_title("D. 54 Mbps Blind RX Recovery Across 160 dB Input Range")
+    ax.set_xlabel("Channel Amplitude Gain (dB)")
+    ax.set_ylabel("Exact Packet Recovery (%)")
+    ax.set_ylim(0, 115)
+    ax.grid(True, axis="y", alpha=0.25)
+    ax.legend(loc="lower right", fontsize=8)
+
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return {
+        "scale_err_db": scale_summary,
+        "early_err_db": dict(zip(mu_vals, early_err_db)),
+        "data_ripple_db": dict(zip(mu_vals, data_ripple_db)),
+        "scales_db": scales_db,
+        "psr_off": psr_off,
+        "psr_on": psr_on,
+    }
+
+
+def make_decision_sweeps_figure(out_path: Path) -> dict:
+    """Render quantitative sweeps for all remaining Engineering Decision Matrix parameters."""
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.6))
+    fig.suptitle(
+        "Phase I–II Decision-Variable Sweeps: Coarse CFO Offset, LTF NLOS First-Peak, CP Backoff & Equalizer Modes",
+        fontsize=11.6,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Panel A: Coarse CFO evaluation offset sweep
+    ax = axes[0, 0]
+    pkt12 = generate_packet(b"DECISION-SWEEP-OFFSET", rate_mbps=12)
+    p12 = float(np.mean(np.abs(pkt12) ** 2))
+    rx_off_base = apply_cfo(apply_timing_offset(pkt12, leading_zeros=160, trailing_zeros=80), 250_000.0)
+    offsets = [0, 8, 16, 32, 48, 64, 80, 96, 112]
+    rmse_6, rmse_10 = [], []
+    for snr_db, out_l in ((6.0, rmse_6), (10.0, rmse_10)):
+        rng = np.random.default_rng(1000 + int(snr_db))
+        errs = {o: [] for o in offsets}
+        for _ in range(120):
+            rx = apply_awgn(rx_off_base, snr_db=snr_db, rng=rng, signal_power=p12)
+            p_stf, _, _, _ = stf_autocorrelation(rx)
+            _, st, _ = detect_packet(rx)
+            if st is not None:
+                for o in offsets:
+                    errs[o].append(estimate_coarse_cfo(p_stf, st, offset=o, avg_len=32) - 250_000.0)
+        for o in offsets:
+            out_l.append(float(np.sqrt(np.mean(np.square(errs[o])))) / 1e3)
+    ax.plot(offsets, rmse_6, "o-", color="#d62728", linewidth=1.8, label="6 dB AWGN")
+    ax.plot(offsets, rmse_10, "s-", color="#1f77b4", linewidth=1.8, label="10 dB AWGN")
+    ax.axvline(32, color="#2ca02c", linestyle="--", linewidth=1.5, label="Selected offset = 32")
+    ax.set_title("A. Coarse CFO P(d) Start Offset Sweep (avg_len = 32)")
+    ax.set_xlabel("Offset Past STF start_idx (samples)")
+    ax.set_ylabel("Coarse CFO RMSE (kHz)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="upper left", fontsize=8)
+
+    # Panel B: LTF first_peak_ratio (Rayleigh 50 ns NLOS) & lookback GI2 cliff
+    ax = axes[0, 1]
+    ratios = [0.15, 0.25, 0.40, 0.55, 0.70, 0.85, 1.00]
+    rng = np.random.default_rng(2026)
+    exact_r, early_r, late_r = {r: 0 for r in ratios}, {r: 0 for r in ratios}, {r: 0 for r in ratios}
+    n_draws = 250
+    for _ in range(n_draws):
+        taps = generate_rayleigh_taps(5, rms_delay_ns=50.0, rng=rng, normalize_energy=True)
+        rx_mp = apply_multipath(pkt12, taps)
+        rx = apply_awgn(
+            apply_timing_offset(rx_mp, leading_zeros=140, trailing_zeros=80),
+            snr_db=10.0,
+            rng=rng,
+            signal_power=float(np.mean(np.abs(rx_mp) ** 2)),
+        )
+        t1_true = 140 + 192
+        for r in ratios:
+            rule = "argmax" if r == 1.0 else "first_peak"
+            t1_h, _, _ = acquire_ltf_timing(
+                rx, search_start=240, search_end=420, peak_rule=rule, first_peak_ratio=r, first_peak_lookback=16
+            )
+            if t1_h == t1_true:
+                exact_r[r] += 1
+            elif t1_h < t1_true:
+                early_r[r] += 1
+            else:
+                late_r[r] += 1
+    exact_pct = [100.0 * exact_r[r] / n_draws for r in ratios]
+    early_pct = [100.0 * early_r[r] / n_draws for r in ratios]
+    late_pct = [100.0 * late_r[r] / n_draws for r in ratios]
+    ax.plot(ratios, exact_pct, "o-", color="#2ca02c", linewidth=2.0, label="Exact T1 Lock (%)")
+    ax.plot(ratios, early_pct, "^--", color="#ff7f0e", linewidth=1.6, label="Early False Trigger (%)")
+    ax.plot(ratios, late_pct, "s--", color="#d62728", linewidth=1.6, label="Late Multipath Lock (%)")
+    ax.axvline(0.40, color="#1f77b4", linestyle=":", linewidth=1.6, label="Selected ratio = 0.40")
+    ax.set_title("B. LTF first_peak_ratio Over 50 ns Rayleigh NLOS (10 dB)")
+    ax.set_xlabel("first_peak_ratio (1.00 = argmax)")
+    ax.set_ylabel("Outcome Share (%)")
+    ax.set_ylim(-3, 105)
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="center right", fontsize=7.8)
+
+    # Panel C: Integrated cp_offset FFT-window backoff under late-locked NLOS multipath
+    ax = axes[1, 0]
+    pay54 = b"CP-OFFSET-BACKOFF-54MBPS-" * 4
+    pkt54 = generate_packet(pay54, rate_mbps=54, scrambler_seed=0b1010110)
+    taps_cp = np.array([0.45, 0.05, 0.05, 0.05, 0.80, 0.30, 0.25, 0.20, 0.15], dtype=np.complex128)
+    taps_cp /= np.linalg.norm(taps_cp)
+    mp_cp = apply_multipath(pkt54, taps_cp)
+    p_cp_s = float(np.mean(np.abs(mp_cp) ** 2))
+    rx_cp_b = apply_cfo(apply_timing_offset(mp_cp, leading_zeros=160, trailing_zeros=100), 200_000.0)
+    tx_b_cp = np.unpackbits(np.frombuffer(pay54, dtype=np.uint8), bitorder="little")
+    cp_offs = [0, 2, 4, 6, 8, 10, 12, 14, 16]
+    cp_bers = []
+    for off in cp_offs:
+        errs = 0
+        for tr in range(20):
+            rx_t = apply_awgn(rx_cp_b, snr_db=26.0, rng=np.random.default_rng(4000 + tr), signal_power=p_cp_s)
+            res = receive_packet(rx_t, cp_offset=off)
+            if res.signal_valid and res.psdu is not None and len(res.psdu) == len(pay54):
+                errs += int(np.sum(tx_b_cp != np.unpackbits(np.frombuffer(res.psdu, dtype=np.uint8), bitorder="little")))
+            else:
+                errs += len(tx_b_cp) // 2
+        cp_bers.append(max(errs / (20 * len(tx_b_cp)), 1e-4))
+    ax.semilogy(cp_offs, cp_bers, "o-", color="#1f77b4", linewidth=2.0, label="54 Mbps 64-QAM BER (t1_err = +4)")
+    ax.axvspan(4, 12, color="#2ca02c", alpha=0.12, label="ISI-Free Window [D-4, N_CP-4] = [4, 12]")
+    ax.set_title("C. Integrated cp_offset Backoff Under Late-Lock NLOS (D = 8)")
+    ax.set_xlabel("cp_offset Inside 16-Sample CP (matched on LTF GI2)")
+    ax.set_ylabel("Effective BER (floor = 1e-4)")
+    ax.set_ylim(8e-5, 0.8)
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(loc="lower center", fontsize=7.8)
+
+    # Panel D: Integrated Equalizer & Viterbi Mode Sweep under Spectral Notch
+    ax = axes[1, 1]
+    pay24 = b"MODE-SWEEP-ZF-MMSE-SOFT-HARD-" * 2
+    pkt24 = generate_packet(pay24, rate_mbps=24)
+    h_notch = np.array([1.0, -0.92], dtype=np.complex128)
+    h_notch /= np.linalg.norm(h_notch)
+    mp_n = apply_multipath(pkt24, h_notch)
+    p_n = float(np.mean(np.abs(mp_n) ** 2))
+    rx_n_b = apply_cfo(apply_timing_offset(mp_n, leading_zeros=150, trailing_zeros=100), 180_000.0)
+    tx_b24 = np.unpackbits(np.frombuffer(pay24, dtype=np.uint8), bitorder="little")
+    snrs_m = [10.0, 12.0, 14.0, 16.0, 18.0]
+    mode_cfg = [
+        ("zf", True, "#2ca02c", "o-", "ZF + CSI Soft Viterbi (selected)"),
+        ("mmse", True, "#1f77b4", "s-", "MMSE + CSI Soft Viterbi"),
+        ("mmse", False, "#ff7f0e", "^--", "MMSE + Hard Viterbi"),
+        ("zf", False, "#d62728", "d--", "ZF + Hard Viterbi"),
+    ]
+    mode_summary = {}
+    for eq_m, sv, col, fmt, lbl in mode_cfg:
+        bers = []
+        for s_db in snrs_m:
+            errs = 0
+            for tr in range(20):
+                rx_t = apply_awgn(rx_n_b, snr_db=s_db, rng=np.random.default_rng(5000 + int(s_db) * 100 + tr), signal_power=p_n)
+                res = receive_packet(rx_t, equalizer=eq_m, soft_viterbi=sv)
+                if res.signal_valid and res.psdu is not None and len(res.psdu) == len(pay24):
+                    errs += int(np.sum(tx_b24 != np.unpackbits(np.frombuffer(res.psdu, dtype=np.uint8), bitorder="little")))
+                else:
+                    errs += len(tx_b24) // 2
+            bers.append(max(errs / (20 * len(tx_b24)), 1e-4))
+        mode_summary[f"{eq_m}_{'soft' if sv else 'hard'}"] = bers
+        ax.semilogy(snrs_m, bers, fmt, color=col, linewidth=1.9, label=lbl)
+    ax.set_title("D. Integrated Equalizer & Viterbi Mode Sweep (h = [1, -0.92])")
+    ax.set_xlabel("Active-Packet SNR (dB)")
+    ax.set_ylabel("Effective BER (24 Mbps 16-QAM)")
+    ax.set_ylim(8e-5, 0.5)
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(loc="lower left", fontsize=7.6)
+
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return {
+        "offset_rmse_6db": dict(zip(offsets, rmse_6)),
+        "offset_rmse_10db": dict(zip(offsets, rmse_10)),
+        "ratio_exact_pct": dict(zip(ratios, exact_pct)),
+        "ratio_early_pct": dict(zip(ratios, early_pct)),
+        "cp_offset_ber": dict(zip(cp_offs, cp_bers)),
+        "mode_ber": mode_summary,
+    }
+
+
+def make_fixed_point_sync_figure(out_path: Path) -> dict:
+    """Render Phase III Qm.n quantization error, sync parity, NCO LUT sweep & AGC-ADC rescue."""
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.6))
+    fig.suptitle(
+        "Phase III Section 6: Fixed-Point (Qm.n) Quantization, Sync Fidelity, NCO LUT & Pre-ADC AGC",
+        fontsize=11.6,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Panel A: Qm.n SQNR vs fractional bits (round vs trunc)
+    ax = axes[0, 0]
+    rng = np.random.default_rng(601)
+    x = rng.uniform(-0.85, 0.85, size=20_000)
+    p_x = float(np.mean(x ** 2))
+    n_list = [4, 6, 8, 10, 12, 14]
+    sqnr_rnd, sqnr_trn, sqnr_thy = [], [], []
+    for n_b in n_list:
+        e_r = quantize(x, QFormat(2, n_b, rounding="round")) - x
+        e_t = quantize(x, QFormat(2, n_b, rounding="trunc")) - x
+        sqnr_rnd.append(10.0 * np.log10(p_x / float(np.mean(e_r ** 2))))
+        sqnr_trn.append(10.0 * np.log10(p_x / float(np.mean(e_t ** 2))))
+        sqnr_thy.append(10.0 * np.log10(p_x / ((2.0 ** (-n_b)) ** 2 / 12.0)))
+    ax.plot(n_list, sqnr_thy, "k:", linewidth=1.6, label="Theoretical round SQNR (+6.02 dB/bit)")
+    ax.plot(n_list, sqnr_rnd, "o-", color="#2ca02c", linewidth=1.9, label="Round-to-nearest (unbiased)")
+    ax.plot(n_list, sqnr_trn, "s--", color="#d62728", linewidth=1.8, label="Truncation (-LSB/2 DC bias)")
+    ax.set_title("A. Q2.n Quantization SQNR: Rounding vs. Truncation")
+    ax.set_xlabel("Fractional Bits n")
+    ax.set_ylabel("Signal-to-Quantization-Noise Ratio (dB)")
+    ax.grid(True, alpha=0.25)
+    ax.legend(loc="lower right", fontsize=8)
+
+    # Panel B: Fixed vs Float Sync Metric MAE & CFO error vs Word Length W
+    ax = axes[0, 1]
+    pkt = generate_packet(b"PHASE3-SYNC-PARITY-" * 2, rate_mbps=12)
+    taps = np.array([0.82, 0.42 * np.exp(-0.7j), 0.25 * np.exp(1.1j), 0.12])
+    taps /= np.linalg.norm(taps)
+    mp = apply_multipath(pkt, taps)
+    rx_s = apply_awgn(
+        apply_cfo(apply_timing_offset(mp, leading_zeros=160, trailing_zeros=80), 240_000.0),
+        snr_db=15.0,
+        rng=np.random.default_rng(603),
+        signal_power=float(np.mean(np.abs(mp) ** 2)),
+    )
+    _, m_stf_fl, _, _ = stf_autocorrelation(rx_s)
+    _, m_ltf_fl = ltf_cross_correlation(rx_s)
+    res_fl = receive_packet(rx_s, enable_agc=True)
+    ws = [6, 8, 10, 12, 14, 16]
+    stf_mae, ltf_mae, cfo_err_w = [], [], []
+    for w in ws:
+        cfg = FixedPointConfig.from_word_length(w)
+        _, m_stf_fx, _, _ = stf_autocorrelation_fixed(rx_s, config=cfg)
+        _, m_ltf_fx = ltf_cross_correlation_fixed(rx_s, config=cfg)
+        r_fx = receive_packet_fixed(rx_s, config=cfg, enable_agc=True)
+        stf_mae.append(float(np.mean(np.abs(m_stf_fx - m_stf_fl))))
+        ltf_mae.append(float(np.mean(np.abs(m_ltf_fx - m_ltf_fl))))
+        cfo_err_w.append(abs((r_fx.total_cfo_hz or 0.0) - (res_fl.total_cfo_hz or 0.0)))
+    ax.semilogy(ws, stf_mae, "o-", color="#1f77b4", linewidth=1.8, label="STF Metric MAE vs Float")
+    ax.semilogy(ws, ltf_mae, "s-", color="#2ca02c", linewidth=1.8, label="LTF Metric MAE vs Float")
+    ax_b2 = ax.twinx()
+    l_cfo = ax_b2.semilogy(ws, np.maximum(cfo_err_w, 1.0), "^--", color="#ff7f0e", linewidth=1.8, label="|Total CFO_fx - CFO_fl| (Hz)")
+    ax.set_title("B. Sync Metric MAE & CFO Error vs. Word Length W")
+    ax.set_xlabel("Total Datapath Word Length W (bits)")
+    ax.set_ylabel("Normalized Metric MAE vs. Float")
+    ax_b2.set_ylabel("|CFO Difference vs. Float| (Hz)", color="#ff7f0e")
+    ax.grid(True, which="both", alpha=0.25)
+    lines = ax.lines + l_cfo
+    ax.legend(lines, [ln.get_label() for ln in lines], loc="upper right", fontsize=7.6)
+
+    # Panel C: NCO LUT bit-width sweep (RMS error vs float NCO)
+    ax = axes[1, 0]
+    pre = generate_preamble()
+    rx_nco = apply_cfo(apply_timing_offset(pre, leading_zeros=120, trailing_zeros=60), 240_000.0)
+    ref_nco = compensate_cfo(rx_nco, 240_000.0)
+    lut_bits = [4, 6, 8, 10, 12, 14]
+    nco_rms_12, nco_rms_16 = [], []
+    for lb in lut_bits:
+        out12 = compensate_cfo_fixed(rx_nco, 240_000.0, config=FixedPointConfig.from_word_length(12, nco_lut_bits=lb))
+        out16 = compensate_cfo_fixed(rx_nco, 240_000.0, config=FixedPointConfig.from_word_length(16, nco_lut_bits=lb))
+        nco_rms_12.append(float(np.sqrt(np.mean(np.abs(out12[120:440] - ref_nco[120:440]) ** 2))))
+        nco_rms_16.append(float(np.sqrt(np.mean(np.abs(out16[120:440] - ref_nco[120:440]) ** 2))))
+    ax.semilogy(lut_bits, nco_rms_12, "s--", color="#ff7f0e", linewidth=1.8, label="W=12 (Q2.10 NCO phasor)")
+    ax.semilogy(lut_bits, nco_rms_16, "o-", color="#1f77b4", linewidth=2.0, label="W=16 (Q2.14 NCO phasor)")
+    ax.axvline(10, color="#2ca02c", linestyle=":", linewidth=1.6, label="Selected LUT = 10 bits (1024 entries)")
+    ax.set_title("C. Fixed-Point NCO LUT Width vs. Compensation Error")
+    ax.set_xlabel("NCO sin/cos LUT Address Bits")
+    ax.set_ylabel("NCO Output RMS Error vs. Float")
+    ax.grid(True, which="both", alpha=0.25)
+    ax.legend(loc="upper right", fontsize=8)
+
+    # Panel D: 10-bit Fixed-Point Dynamic Range (Pre-ADC AGC vs No AGC saturate/wrap)
+    ax = axes[1, 1]
+    pay54 = b"FIXED-POINT-AGC-RESCUE-54M-" * 2
+    pkt54 = generate_packet(pay54, rate_mbps=54)
+    gains_db = [-40, -30, -20, 0, 15, 25]
+    cfg_10_sat = FixedPointConfig.from_word_length(10, overflow="saturate")
+    cfg_10_wrp = FixedPointConfig.from_word_length(10, overflow="wrap")
+    psr_no_sat, psr_no_wrp, psr_agc = [], [], []
+    for g_db in gains_db:
+        lin = 10.0 ** (g_db / 20.0)
+        sc = apply_gain(pkt54, lin)
+        p_sc = float(np.mean(np.abs(sc) ** 2))
+        c_ns, c_nw, c_ag = 0, 0, 0
+        for tr in range(5):
+            rx_t = apply_awgn(
+                apply_cfo(apply_timing_offset(sc, leading_zeros=160, trailing_zeros=80), 200_000.0),
+                snr_db=22.0,
+                rng=np.random.default_rng(6400 + g_db * 10 + tr),
+                signal_power=p_sc,
+            )
+            if receive_packet_fixed(rx_t, config=cfg_10_sat, enable_agc=False).psdu == pay54:
+                c_ns += 1
+            if receive_packet_fixed(rx_t, config=cfg_10_wrp, enable_agc=False).psdu == pay54:
+                c_nw += 1
+            if receive_packet_fixed(rx_t, config=cfg_10_wrp, enable_agc=True).psdu == pay54:
+                c_ag += 1
+        psr_no_sat.append(100.0 * c_ns / 5.0)
+        psr_no_wrp.append(100.0 * c_nw / 5.0)
+        psr_agc.append(100.0 * c_ag / 5.0)
+    xp = np.arange(len(gains_db))
+    wb = 0.27
+    ax.bar(xp - wb, psr_no_wrp, width=wb, color="#d62728", edgecolor="black", label="No AGC (10-bit wrap)")
+    ax.bar(xp, psr_no_sat, width=wb, color="#ff7f0e", edgecolor="black", label="No AGC (10-bit saturate)")
+    ax.bar(xp + wb, psr_agc, width=wb, color="#2ca02c", edgecolor="black", label="Pre-ADC AGC + 10-bit wrap")
+    ax.set_xticks(xp)
+    ax.set_xticklabels([f"{g:+d}" for g in gains_db])
+    ax.set_title("D. 10-bit 54 Mbps Recovery: ADC Overflow/Underflow vs. AGC")
+    ax.set_xlabel("Channel Amplitude Gain (dB)")
+    ax.set_ylabel("Exact Packet Recovery (%)")
+    ax.set_ylim(0, 115)
+    ax.grid(True, axis="y", alpha=0.25)
+    ax.legend(loc="lower center", fontsize=7.6)
+
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return {
+        "sqnr_rnd": dict(zip(n_list, sqnr_rnd)),
+        "sqnr_trn": dict(zip(n_list, sqnr_trn)),
+        "stf_mae": dict(zip(ws, stf_mae)),
+        "ltf_mae": dict(zip(ws, ltf_mae)),
+        "cfo_err_w": dict(zip(ws, cfo_err_w)),
+        "nco_rms_16": dict(zip(lut_bits, nco_rms_16)),
+        "gains_db": gains_db,
+        "psr_no_wrp": psr_no_wrp,
+        "psr_no_sat": psr_no_sat,
+        "psr_agc": psr_agc,
+    }
+
+
+def make_fixed_point_ber_figure(out_path: Path) -> dict:
+    """Render Phase III Floating-Point vs. Fixed-Point BER vs. SNR across word lengths & rounding."""
+    from ofdm.receiver import ber_upper_bound
+
+    payload_bytes = 64
+    bits_per_pkt = payload_bytes * 8
+    d0 = 160
+    cfo_hz = 240_000.0
+    n_pkts = 40  # 20,480 bits per SNR point (95% UCB = 1.46e-4)
+
+    def _run_curve(rate_mbps: int, snrs: list[float], cfg: FixedPointConfig | None, seed: int) -> list[dict]:
+        rng = np.random.default_rng(seed)
+        recs = []
+        for s_db in snrs:
+            errs = 0
+            total_bits = n_pkts * bits_per_pkt
+            for _ in range(n_pkts):
+                pay = rng.bytes(payload_bytes)
+                pkt = generate_packet(pay, rate_mbps=rate_mbps, scrambler_seed=int(rng.integers(1, 128)))
+                p_sig = float(np.mean(np.abs(pkt) ** 2))
+                rx = apply_cfo(apply_timing_offset(pkt, leading_zeros=d0, trailing_zeros=80), cfo_hz, phase_rad=float(rng.uniform(0.0, 2.0 * np.pi)))
+                rx = apply_awgn(rx, snr_db=s_db, rng=rng, signal_power=p_sig)
+                res = receive_packet(rx) if cfg is None else receive_packet_fixed(rx, config=cfg)
+                if res.signal_valid and res.psdu is not None and len(res.psdu) == payload_bytes:
+                    a = np.frombuffer(pay, dtype=np.uint8)
+                    b = np.frombuffer(res.psdu, dtype=np.uint8)
+                    errs += int(np.unpackbits(np.bitwise_xor(a, b)).sum())
+                else:
+                    errs += bits_per_pkt // 2
+            recs.append(
+                {
+                    "snr_db": float(s_db),
+                    "num_bits": total_bits,
+                    "bit_errors": errs,
+                    "ber": errs / total_bits,
+                    "ucb95": ber_upper_bound(total_bits, 0.95),
+                    "is_upper_bound": errs == 0,
+                }
+            )
+        return recs
+
+    snrs_12 = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0]
+    snrs_54 = [13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 20.0, 22.0]
+
+    c12_fl = _run_curve(12, snrs_12, None, 6100)
+    c12_w16 = _run_curve(12, snrs_12, FixedPointConfig.from_word_length(16), 6100)
+    c12_w10 = _run_curve(12, snrs_12, FixedPointConfig.from_word_length(10), 6100)
+    c12_w8 = _run_curve(12, snrs_12, FixedPointConfig.from_word_length(8), 6100)
+    c12_w6 = _run_curve(12, snrs_12, FixedPointConfig.from_word_length(6), 6100)
+
+    c54_fl = _run_curve(54, snrs_54, None, 6500)
+    c54_w16 = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(16), 6500)
+    c54_w12 = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(12), 6500)
+    c54_w10 = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(10), 6500)
+    c54_w8 = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(8), 6500)
+    c54_w10_trn = _run_curve(54, snrs_54, FixedPointConfig.from_word_length(10, rounding="trunc"), 6500)
+
+    def _plot_ber_u(ax, records: list[dict], color: str, label: str, marker: str = "o", ls: str = "-") -> None:
+        xs_nz, ys_nz, xs_ub, ys_ub = [], [], [], []
+        for idx, rec in enumerate(records):
+            if rec["is_upper_bound"]:
+                xs_ub.append(rec["snr_db"])
+                ys_ub.append(rec["ucb95"])
+                if idx > 0 and not records[idx - 1]["is_upper_bound"]:
+                    ax.semilogy([records[idx - 1]["snr_db"], rec["snr_db"]], [records[idx - 1]["ber"], rec["ucb95"]], linestyle=":", color=color, linewidth=1.3, alpha=0.8)
+            else:
+                xs_nz.append(rec["snr_db"])
+                ys_nz.append(rec["ber"])
+        if xs_nz:
+            ax.semilogy(xs_nz, ys_nz, marker=marker, linestyle=ls, color=color, linewidth=1.9, markersize=5.2, label=label)
+        if xs_ub:
+            ax.semilogy(xs_ub, ys_ub, marker="v", linestyle="None", color=color, markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, zorder=5)
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.8, 6.0))
+    fig.suptitle(
+        "Phase III Section 6: Floating-Point vs. Fixed-Point (Qm.n) BER Comparison (d0 = 160, CFO = +240 kHz)",
+        fontsize=11.6,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    _plot_ber_u(ax_l, c12_fl, "#111111", "Float64 Reference", marker="x", ls="--")
+    _plot_ber_u(ax_l, c12_w16, "#2ca02c", "Fixed W=16 (Q2.14 / Q10.14)", marker="o")
+    _plot_ber_u(ax_l, c12_w10, "#1f77b4", "Fixed W=10 (Q2.8)", marker="s")
+    _plot_ber_u(ax_l, c12_w8, "#ff7f0e", "Fixed W=8 (Q2.6)", marker="^")
+    _plot_ber_u(ax_l, c12_w6, "#d62728", "Fixed W=6 (Q2.4)", marker="d")
+    ax_l.plot([], [], marker="v", linestyle="None", color="black", markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, label="Open triangle: 95% UCB (< 1.46e-4)")
+    ax_l.set_title("12 Mbps QPSK R=1/2 (20,480 bits/SNR)")
+    ax_l.set_xlabel("Active-Packet Time-Domain SNR (dB)")
+    ax_l.set_ylabel("Effective End-to-End BER")
+    ax_l.set_ylim(7e-5, 0.8)
+    ax_l.grid(True, which="both", alpha=0.25)
+    ax_l.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.8, frameon=True)
+
+    _plot_ber_u(ax_r, c54_fl, "#111111", "Float64 Reference", marker="x", ls="--")
+    _plot_ber_u(ax_r, c54_w16, "#2ca02c", "Fixed W=16 (Q2.14, round)", marker="o")
+    _plot_ber_u(ax_r, c54_w12, "#1f77b4", "Fixed W=12 (Q2.10, round)", marker="s")
+    _plot_ber_u(ax_r, c54_w10, "#ff7f0e", "Fixed W=10 (Q2.8, round)", marker="^")
+    _plot_ber_u(ax_r, c54_w10_trn, "#9467bd", "Fixed W=10 (Q2.8, trunc)", marker="v", ls="-.")
+    _plot_ber_u(ax_r, c54_w8, "#d62728", "Fixed W=8 (Q2.6, round)", marker="d")
+    ax_r.plot([], [], marker="v", linestyle="None", color="black", markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, label="Open triangle: 95% UCB (< 1.46e-4)")
+    ax_r.set_title("54 Mbps 64-QAM R=3/4 (20,480 bits/SNR)")
+    ax_r.set_xlabel("Active-Packet Time-Domain SNR (dB)")
+    ax_r.set_ylabel("Effective End-to-End BER")
+    ax_r.set_ylim(7e-5, 0.8)
+    ax_r.grid(True, which="both", alpha=0.25)
+    ax_r.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.8, frameon=True)
+
+    fig.tight_layout(rect=[0.0, 0.04, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return {
+        "c12": {"fl": c12_fl, "w16": c12_w16, "w10": c12_w10, "w8": c12_w8, "w6": c12_w6},
+        "c54": {"fl": c54_fl, "w16": c54_w16, "w12": c54_w12, "w10": c54_w10, "w10_trn": c54_w10_trn, "w8": c54_w8},
+    }
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate CIE 478 verification figures.")
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        default=None,
+        help="Optional subset of figure tags to generate (e.g. fig12 fig13 fig14 fig15).",
+    )
+    args = parser.parse_args()
+    only = set(args.only) if args.only else None
+
+    def _want(tag: str) -> bool:
+        return only is None or tag in only
+
     fig_dir = ROOT / "docs" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    make_preamble_figure(fig_dir / "fig1_preamble_waveforms.png")
-    make_channel_figure(fig_dir / "fig2_channel_impairments.png")
-    make_tx_figure(fig_dir / "fig3_tx_constellations_and_packet.png")
+    if _want("fig1"):
+        make_preamble_figure(fig_dir / "fig1_preamble_waveforms.png")
+    if _want("fig2"):
+        make_channel_figure(fig_dir / "fig2_channel_impairments.png")
+    if _want("fig3"):
+        make_tx_figure(fig_dir / "fig3_tx_constellations_and_packet.png")
 
-    snrs_db = np.array([-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0])
-    sweep_data = _generate_stf_sweep_dataset(
-        snrs_db=snrs_db,
-        window_lens=(16, 32, 48, 64),
-        n_pkt_trials=200,
-        n_noise_frames=2000,
-    )
-    make_stf_overview_figure(fig_dir / "fig4_stf_metric_overview.png", sweep_data)
-    s_len = make_window_len_sweep_figure(fig_dir / "fig4a_sweep_window_len.png", sweep_data)
-    s_thr = make_threshold_sweep_figure(fig_dir / "fig4b_sweep_threshold.png", sweep_data)
-    s_plt = make_min_plateau_sweep_figure(fig_dir / "fig4c_sweep_min_plateau.png", sweep_data)
-    s_cfo = make_coarse_cfo_verification_figure(fig_dir / "fig5_coarse_cfo_verification.png")
-    s_cfo_awgn = make_coarse_cfo_awgn_sweep_figure(fig_dir / "fig5a_coarse_cfo_awgn_sweep.png")
-    s_ltf = make_ltf_timing_figure(fig_dir / "fig6_ltf_timing_acquisition.png")
-    s_fine = make_fine_cfo_figure(fig_dir / "fig7_fine_cfo_verification.png")
-    s_cp = make_cp_symbol_timing_figure(fig_dir / "fig8_cp_symbol_timing.png")
-    s_eq = make_equalizer_verification_figure(fig_dir / "fig8_channel_est_and_equalization.png")
-    s_dec = make_decoder_verification_figure(fig_dir / "fig9_decoder_viterbi_verification.png")
-    s_sys = make_phase2_system_tests_figure(fig_dir / "fig10_phase2_system_tests.png")
-    s_ber = make_phase2_ber_figure(fig_dir / "fig11_phase2_ber_vs_snr.png")
+    if any(_want(t) for t in ("fig4", "fig4a", "fig4b", "fig4c")):
+        snrs_db = np.array([-4.0, -2.0, 0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0])
+        sweep_data = _generate_stf_sweep_dataset(
+            snrs_db=snrs_db,
+            window_lens=(16, 32, 48, 64),
+            n_pkt_trials=200,
+            n_noise_frames=2000,
+        )
+        if _want("fig4"):
+            make_stf_overview_figure(fig_dir / "fig4_stf_metric_overview.png", sweep_data)
+        s_len = make_window_len_sweep_figure(fig_dir / "fig4a_sweep_window_len.png", sweep_data) if _want("fig4a") else {}
+        s_thr = make_threshold_sweep_figure(fig_dir / "fig4b_sweep_threshold.png", sweep_data) if _want("fig4b") else {}
+        s_plt = make_min_plateau_sweep_figure(fig_dir / "fig4c_sweep_min_plateau.png", sweep_data) if _want("fig4c") else {}
+    else:
+        s_len, s_thr, s_plt = {}, {}, {}
+
+    s_cfo = make_coarse_cfo_verification_figure(fig_dir / "fig5_coarse_cfo_verification.png") if _want("fig5") else {}
+    s_cfo_awgn = make_coarse_cfo_awgn_sweep_figure(fig_dir / "fig5a_coarse_cfo_awgn_sweep.png") if _want("fig5a") else {}
+    s_ltf = make_ltf_timing_figure(fig_dir / "fig6_ltf_timing_acquisition.png") if _want("fig6") else {}
+    s_fine = make_fine_cfo_figure(fig_dir / "fig7_fine_cfo_verification.png") if _want("fig7") else {}
+    s_cp = make_cp_symbol_timing_figure(fig_dir / "fig8_cp_symbol_timing.png") if _want("fig8") else {}
+    s_eq = make_equalizer_verification_figure(fig_dir / "fig8_channel_est_and_equalization.png") if _want("fig8eq") else {}
+    s_dec = make_decoder_verification_figure(fig_dir / "fig9_decoder_viterbi_verification.png") if _want("fig9") else {}
+    s_sys = make_phase2_system_tests_figure(fig_dir / "fig10_phase2_system_tests.png") if _want("fig10") else {}
+    s_ber = make_phase2_ber_figure(fig_dir / "fig11_phase2_ber_vs_snr.png") if _want("fig11") else {}
+    s_agc = make_agc_verification_figure(fig_dir / "fig12_agc_verification.png") if _want("fig12") else {}
+    s_swp = make_decision_sweeps_figure(fig_dir / "fig13_decision_variable_sweeps.png") if _want("fig13") else {}
+    s_fp_sync = make_fixed_point_sync_figure(fig_dir / "fig14_fixed_point_quantization_and_sync.png") if _want("fig14") else {}
+    s_fp_ber = make_fixed_point_ber_figure(fig_dir / "fig15_fixed_point_vs_float_ber.png") if _want("fig15") else {}
 
     print("Generated figures in", fig_dir)
-    print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
-    for k, v in s_len.items():
-        print(f"L={k:2d} | plat={v['plateau_width']:3d} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@4dB={v['pd_4db']:.3f} PD@10dB={v['pd_10db']:.3f} | single_PFA(emp/thy)={v['single_pfa_emp']:.2e}/{v['single_pfa_thy']:.2e} | frame_PFA={v['frame_pfa']:.4f} | off@10dB={v['offset_mean_10db']:+.1f}")
-    print("\n--- Sweep 2: threshold gamma (L=32, K=16) ---")
-    for k, v in s_thr.items():
-        print(f"gamma={k:.2f} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@6dB={v['pd_6db']:.3f} | prem@2dB={v['prem_2db']:.3f} | PFA(K=1)={v['pfa_k1']:.4f} | PFA(K=16)={v['pfa_k16']:.4f}")
-    print("\n--- Sweep 3: min_plateau K (L=32, gamma=0.40) ---")
-    for k, v in s_plt.items():
-        print(f"K={k:2d} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@4dB={v['pd_4db']:.3f} PD@10dB={v['pd_10db']:.3f} | PFA(g=0.12/0.16/0.20/0.40)={v['pfa_g12']:.4f}/{v['pfa_g16']:.4f}/{v['pfa_g20']:.4f}/{v['pfa_g40']:.4f} | confirm_samp={v['confirm_sample']:.1f} | rem_STF={v['remaining_stf']:.1f}")
-    print("\n--- Task 2: Coarse CFO Verification ---")
-    print(f"Max noiseless in-range err = {s_cfo['max_noiseless_inrange_err_hz']:.3e} Hz | +700 kHz est = {s_cfo['wrap_700_khz']:+.2f} kHz")
-    print("10 dB residual RMSE (kHz):", {k: round(v, 3) for k, v in s_cfo["residual_rmse_10db_khz"].items()})
-    print("\n--- Task 2: Coarse CFO AWGN Sweep (250 kHz true CFO) ---")
-    for idx, snr_val in enumerate(s_cfo_awgn["snrs"]):
+    if s_len:
+        print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
+        for k, v in s_len.items():
+            print(f"L={k:2d} | plat={v['plateau_width']:3d} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@4dB={v['pd_4db']:.3f} PD@10dB={v['pd_10db']:.3f} | single_PFA(emp/thy)={v['single_pfa_emp']:.2e}/{v['single_pfa_thy']:.2e} | frame_PFA={v['frame_pfa']:.4f} | off@10dB={v['offset_mean_10db']:+.1f}")
+    if s_thr:
+        print("\n--- Sweep 2: threshold gamma (L=32, K=16) ---")
+        for k, v in s_thr.items():
+            print(f"gamma={k:.2f} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@6dB={v['pd_6db']:.3f} | prem@2dB={v['prem_2db']:.3f} | PFA(K=1)={v['pfa_k1']:.4f} | PFA(K=16)={v['pfa_k16']:.4f}")
+    if s_plt:
+        print("\n--- Sweep 3: min_plateau K (L=32, gamma=0.40) ---")
+        for k, v in s_plt.items():
+            print(f"K={k:2d} | PD@0dB={v['pd_0db']:.3f} PD@2dB={v['pd_2db']:.3f} PD@4dB={v['pd_4db']:.3f} PD@10dB={v['pd_10db']:.3f} | PFA(g=0.12/0.16/0.20/0.40)={v['pfa_g12']:.4f}/{v['pfa_g16']:.4f}/{v['pfa_g20']:.4f}/{v['pfa_g40']:.4f} | confirm_samp={v['confirm_sample']:.1f} | rem_STF={v['remaining_stf']:.1f}")
+    if s_cfo:
+        print("\n--- Task 2: Coarse CFO Verification ---")
+        print(f"Max noiseless in-range err = {s_cfo['max_noiseless_inrange_err_hz']:.3e} Hz | +700 kHz est = {s_cfo['wrap_700_khz']:+.2f} kHz")
+        print("10 dB residual RMSE (kHz):", {k: round(v, 3) for k, v in s_cfo["residual_rmse_10db_khz"].items()})
+    if s_cfo_awgn:
+        print("\n--- Task 2: Coarse CFO AWGN Sweep (250 kHz true CFO) ---")
+        for idx, snr_val in enumerate(s_cfo_awgn["snrs"]):
+            print(
+                f"SNR={snr_val:4.1f} dB (n_det={s_cfo_awgn['det_counts'][snr_val]:3d}) | "
+                f"RMSE avg1={s_cfo_awgn['rmse_by_avg'][1][idx]:5.2f} kHz | "
+                f"avg16={s_cfo_awgn['rmse_by_avg'][16][idx]:5.2f} kHz | "
+                f"avg32={s_cfo_awgn['rmse_by_avg'][32][idx]:5.2f} kHz (max={s_cfo_awgn['max_err_32'][idx]:5.2f} kHz) | "
+                f"avg64={s_cfo_awgn['rmse_by_avg'][64][idx]:5.2f} kHz"
+            )
+        print("Trade-off RMSE @2/6/10 dB:", {s: {k: round(v, 2) for k, v in d.items()} for s, d in s_cfo_awgn["trade_summary"].items()})
+    if s_ltf:
+        print("\n--- Task 3: LTF Timing Acquisition ---")
+        print("Single vs Dual T1% (20/10/5 dB):", s_ltf["single_t1_pct"], "T2_conf%:", s_ltf["single_t2_pct"], "Dual%:", s_ltf["dual_t1_pct"])
+        print(f"5x Burst err: raw={s_ltf['t1_raw_err']:+d}, norm={s_ltf['t1_norm_err']:+d}")
         print(
-            f"SNR={snr_val:4.1f} dB (n_det={s_cfo_awgn['det_counts'][snr_val]:3d}) | "
-            f"RMSE avg1={s_cfo_awgn['rmse_by_avg'][1][idx]:5.2f} kHz | "
-            f"avg16={s_cfo_awgn['rmse_by_avg'][16][idx]:5.2f} kHz | "
-            f"avg32={s_cfo_awgn['rmse_by_avg'][32][idx]:5.2f} kHz (max={s_cfo_awgn['max_err_32'][idx]:5.2f} kHz) | "
-            f"avg64={s_cfo_awgn['rmse_by_avg'][64][idx]:5.2f} kHz"
+            f"Multipath exact%: LOS=({s_ltf['los_a']:.1f}/{s_ltf['los_f']:.1f}), "
+            f"NLOS=({s_ltf['nlos_a']:.1f}/{s_ltf['nlos_f']:.1f}), "
+            f"Rayleigh50ns=({s_ltf['ray_a']:.1f}% MAE={s_ltf['ray_mae_a']:.2f} vs {s_ltf['ray_f']:.1f}% MAE={s_ltf['ray_mae_f']:.2f})"
         )
-    print("Trade-off RMSE @2/6/10 dB:", {s: {k: round(v, 2) for k, v in d.items()} for s, d in s_cfo_awgn["trade_summary"].items()})
-    print("\n--- Task 3: LTF Timing Acquisition ---")
-    print("Single vs Dual T1% (20/10/5 dB):", s_ltf["single_t1_pct"], "T2_conf%:", s_ltf["single_t2_pct"], "Dual%:", s_ltf["dual_t1_pct"])
-    print(f"5x Burst err: raw={s_ltf['t1_raw_err']:+d}, norm={s_ltf['t1_norm_err']:+d}")
-    print(
-        f"Multipath exact%: LOS=({s_ltf['los_a']:.1f}/{s_ltf['los_f']:.1f}), "
-        f"NLOS=({s_ltf['nlos_a']:.1f}/{s_ltf['nlos_f']:.1f}), "
-        f"Rayleigh50ns=({s_ltf['ray_a']:.1f}% MAE={s_ltf['ray_mae_a']:.2f} vs {s_ltf['ray_f']:.1f}% MAE={s_ltf['ray_mae_f']:.2f})"
-    )
-    print("\n--- Task 4: Fine CFO Verification ---")
-    print(f"Max noiseless in-range err = {s_fine['max_inrange_err']:.3e} Hz | +200 kHz wraps to {s_fine['wrap_200']/1e3:+.2f} kHz")
-    for s, c, f in zip(s_fine["snrs_db"], s_fine["coarse_rmse_khz"], s_fine["fine_rmse_khz"]):
-        print(f"SNR={s:4.1f} dB | Coarse={c:5.2f} kHz | Fine={f:5.2f} kHz")
-    print(f"Multipath T1 vs GI2 noiseless err: T1={s_fine['err_t1_mp_noiseless']:.2e} Hz, GI2={s_fine['err_gi2_mp_noiseless']:.1f} Hz")
-    print("Multipath T1/GI2 RMSE @ 10/20 dB (kHz):", round(s_fine["rmse_t1_mp_khz"][1], 2), "/", round(s_fine["rmse_gi2_mp_khz"][1], 2), "&", round(s_fine["rmse_t1_mp_khz"][3], 2), "/", round(s_fine["rmse_gi2_mp_khz"][3], 2))
-    print(f"10 dB E2E RMS residual CFO: coarse={s_fine['e2e_rms_10db_c']:.1f} Hz, coarse+fine={s_fine['e2e_rms_10db_f']:.1f} Hz | 20 dB: coarse={s_fine['e2e_rms_20db_c']:.1f} Hz, coarse+fine={s_fine['e2e_rms_20db_f']:.1f} Hz")
-    print("\n--- Task 5: CP Symbol Timing & Delay Spread ---")
-    print(f"10 dB sample errs: 1-sym={s_cp['s1_err_10db']:+d}, 6-sym={s_cp['s6_err_10db']:+d}")
-    for n, r5, r10n, r10m in zip(s_cp["num_list"], s_cp["rmse_5_norm"], s_cp["rmse_10_norm"], s_cp["rmse_10_mag"]):
-        print(f"num_sym={n:2d} | RMSE_5dB_norm={r5:.2f} | RMSE_10dB_norm={r10n:.2f} | RMSE_10dB_mag={r10m:.2f}")
-    print(f"Delay-spread EVM%: D=4 valid[4..16] max={s_cp['max_evm_d4_valid_pct']:.4f}%, off=0 -> {s_cp['evm_d4_off0_pct']:.2f}%, off=18 -> {s_cp['evm_d4_off18_pct']:.2f}% | D=20 min={s_cp['min_evm_d20_pct']:.2f}%")
-    print(f"25x Burst err: mag={s_cp['burst_mag_err']:+d}, norm={s_cp['burst_norm_err']:+d}")
-    print("\n--- Task 6: Equalizer Verification ---")
-    print(
-        f"LTF MSE @10dB: 1-sym={s_eq['mse_1sym_10db']:.5f}, 2-sym={s_eq['mse_2sym_10db']:.5f} "
-        f"(ratio={s_eq['mse_2sym_10db']/s_eq['mse_1sym_10db']:.3f}) | "
-        f"Null MSE @10dB: ZF={s_eq['zf_mse_10db']:.4f}, MMSE={s_eq['mmse_mse_10db']:.4f} | "
-        f"@15dB: ZF={s_eq['zf_mse_15db']:.4f}, MMSE={s_eq['mmse_mse_15db']:.4f} | "
-        f"Pilot track MSE: {s_eq['mse_before_track']:.4f} -> {s_eq['mse_after_track']:.4f}"
-    )
-    print("\n--- Task 7: Decoder Verification ---")
-    print("AWGN 6 Mbps Hard/Soft @-2,0,2 dB:", [(round(s_dec["b6_h"][i], 5), round(s_dec["b6_s"][i], 5)) for i in (0, 1, 2)])
-    print("AWGN 18 Mbps Hard/Soft @2,4,6 dB:", [(round(s_dec["b18_h"][i], 5), round(s_dec["b18_s"][i], 5)) for i in (2, 3, 4)])
-    print("AWGN 54 Mbps Hard/Soft @10,12,14 dB:", [(round(s_dec["b54_h"][i], 5), round(s_dec["b54_s"][i], 5)) for i in (6, 7, 8)])
-    for i, s_val in enumerate(s_dec["snrs_mp"]):
-        print(f"Null 24 Mbps SNR={s_val:4.1f} dB | ZF-Hard={s_dec['mp_zf_hard'][i]:.5f} | MMSE-Hard={s_dec['mp_mmse_hard'][i]:.5f} | ZF-Soft={s_dec['mp_zf_soft'][i]:.5f} | ZF-CSI-Soft={s_dec['mp_zf_csi'][i]:.5f}")
-    print("\n--- Phase II Section 5.1: 7 System-Level Tests ---")
-    for r in s_sys["rows"]:
-        lbl = r["label"].replace("\n", " ")
-        print(f"{lbl:22s} | stf_off={r['stf_offset']:+5.1f} | max_t1_err={r['t1_err']:.0f} | max_cp_err={r['cp_err']:.0f} | coarse_rms={r['coarse_err_hz']:.2f} Hz | total_rms={r['total_err_hz']:.2f} Hz | pass={r['pass_pct']:.1f}%")
-    print("Boundary sweep (kHz -> PSR%):", list(zip([int(x) for x in s_sys["cfo_sweep_khz"]], [round(p, 1) for p in s_sys["psr_pct"]])))
-    print("\n--- Phase II Section 5.2: Full Receiver BER vs. SNR ---")
-    for name, recs in s_ber.items():
-        print(f"Curve: {name}")
-        for rec in recs:
-            tag = f"< {rec['ucb95']:.2e} (95% UCB)" if rec["is_upper_bound"] else f"{rec['ber']:.4e}"
-            hdr = f" | hdr={rec['hdr_pct']:5.1f}%" if "hdr_pct" in rec else ""
-            print(f"  SNR={rec['snr_db']:4.1f} dB | bits={rec['num_bits']:6d} | errs={rec['bit_errors']:5d} | BER={tag}{hdr}")
+    if s_fine:
+        print("\n--- Task 4: Fine CFO Verification ---")
+        print(f"Max noiseless in-range err = {s_fine['max_inrange_err']:.3e} Hz | +200 kHz wraps to {s_fine['wrap_200']/1e3:+.2f} kHz")
+        for s, c, f in zip(s_fine["snrs_db"], s_fine["coarse_rmse_khz"], s_fine["fine_rmse_khz"]):
+            print(f"SNR={s:4.1f} dB | Coarse={c:5.2f} kHz | Fine={f:5.2f} kHz")
+        print(f"Multipath T1 vs GI2 noiseless err: T1={s_fine['err_t1_mp_noiseless']:.2e} Hz, GI2={s_fine['err_gi2_mp_noiseless']:.1f} Hz")
+        print("Multipath T1/GI2 RMSE @ 10/20 dB (kHz):", round(s_fine["rmse_t1_mp_khz"][1], 2), "/", round(s_fine["rmse_gi2_mp_khz"][1], 2), "&", round(s_fine["rmse_t1_mp_khz"][3], 2), "/", round(s_fine["rmse_gi2_mp_khz"][3], 2))
+        print(f"10 dB E2E RMS residual CFO: coarse={s_fine['e2e_rms_10db_c']:.1f} Hz, coarse+fine={s_fine['e2e_rms_10db_f']:.1f} Hz | 20 dB: coarse={s_fine['e2e_rms_20db_c']:.1f} Hz, coarse+fine={s_fine['e2e_rms_20db_f']:.1f} Hz")
+    if s_cp:
+        print("\n--- Task 5: CP Symbol Timing & Delay Spread ---")
+        print(f"10 dB sample errs: 1-sym={s_cp['s1_err_10db']:+d}, 6-sym={s_cp['s6_err_10db']:+d}")
+        for n, r5, r10n, r10m in zip(s_cp["num_list"], s_cp["rmse_5_norm"], s_cp["rmse_10_norm"], s_cp["rmse_10_mag"]):
+            print(f"num_sym={n:2d} | RMSE_5dB_norm={r5:.2f} | RMSE_10dB_norm={r10n:.2f} | RMSE_10dB_mag={r10m:.2f}")
+        print(f"Delay-spread EVM%: D=4 valid[4..16] max={s_cp['max_evm_d4_valid_pct']:.4f}%, off=0 -> {s_cp['evm_d4_off0_pct']:.2f}%, off=18 -> {s_cp['evm_d4_off18_pct']:.2f}% | D=20 min={s_cp['min_evm_d20_pct']:.2f}%")
+        print(f"25x Burst err: mag={s_cp['burst_mag_err']:+d}, norm={s_cp['burst_norm_err']:+d}")
+    if s_eq:
+        print("\n--- Task 6: Equalizer Verification ---")
+        print(
+            f"LTF MSE @10dB: 1-sym={s_eq['mse_1sym_10db']:.5f}, 2-sym={s_eq['mse_2sym_10db']:.5f} "
+            f"(ratio={s_eq['mse_2sym_10db']/s_eq['mse_1sym_10db']:.3f}) | "
+            f"Null MSE @10dB: ZF={s_eq['zf_mse_10db']:.4f}, MMSE={s_eq['mmse_mse_10db']:.4f} | "
+            f"@15dB: ZF={s_eq['zf_mse_15db']:.4f}, MMSE={s_eq['mmse_mse_15db']:.4f} | "
+            f"Pilot track MSE: {s_eq['mse_before_track']:.4f} -> {s_eq['mse_after_track']:.4f}"
+        )
+    if s_dec:
+        print("\n--- Task 7: Decoder Verification ---")
+        print("AWGN 6 Mbps Hard/Soft @-2,0,2 dB:", [(round(s_dec["b6_h"][i], 5), round(s_dec["b6_s"][i], 5)) for i in (0, 1, 2)])
+        print("AWGN 18 Mbps Hard/Soft @2,4,6 dB:", [(round(s_dec["b18_h"][i], 5), round(s_dec["b18_s"][i], 5)) for i in (2, 3, 4)])
+        print("AWGN 54 Mbps Hard/Soft @10,12,14 dB:", [(round(s_dec["b54_h"][i], 5), round(s_dec["b54_s"][i], 5)) for i in (6, 7, 8)])
+        for i, s_val in enumerate(s_dec["snrs_mp"]):
+            print(f"Null 24 Mbps SNR={s_val:4.1f} dB | ZF-Hard={s_dec['mp_zf_hard'][i]:.5f} | MMSE-Hard={s_dec['mp_mmse_hard'][i]:.5f} | ZF-Soft={s_dec['mp_zf_soft'][i]:.5f} | ZF-CSI-Soft={s_dec['mp_zf_csi'][i]:.5f}")
+    if s_sys:
+        print("\n--- Phase II Section 5.1: 7 System-Level Tests ---")
+        for r in s_sys["rows"]:
+            lbl = r["label"].replace("\n", " ")
+            print(f"{lbl:22s} | stf_off={r['stf_offset']:+5.1f} | max_t1_err={r['t1_err']:.0f} | max_cp_err={r['cp_err']:.0f} | coarse_rms={r['coarse_err_hz']:.2f} Hz | total_rms={r['total_err_hz']:.2f} Hz | pass={r['pass_pct']:.1f}%")
+        print("Boundary sweep (kHz -> PSR%):", list(zip([int(x) for x in s_sys["cfo_sweep_khz"]], [round(p, 1) for p in s_sys["psr_pct"]])))
+    if s_ber:
+        print("\n--- Phase II Section 5.2: Full Receiver BER vs. SNR ---")
+        for name, recs in s_ber.items():
+            print(f"Curve: {name}")
+            for rec in recs:
+                tag = f"< {rec['ucb95']:.2e} (95% UCB)" if rec["is_upper_bound"] else f"{rec['ber']:.4e}"
+                hdr = f" | hdr={rec['hdr_pct']:5.1f}%" if "hdr_pct" in rec else ""
+                print(f"  SNR={rec['snr_db']:4.1f} dB | bits={rec['num_bits']:6d} | errs={rec['bit_errors']:5d} | BER={tag}{hdr}")
+    if s_agc:
+        print("\n--- Bonus (§10): AGC Verification ---")
+        print("LTF power err (dB):", {k: round(v, 3) for k, v in s_agc["scale_err_db"].items()})
+        print("mu early err (dB):", {k: round(v, 3) for k, v in s_agc["early_err_db"].items()})
+        print("mu DATA ripple (dB):", {k: round(v, 3) for k, v in s_agc["data_ripple_db"].items()})
+        print("160 dB PSR OFF%:", list(zip(s_agc["scales_db"], s_agc["psr_off"])))
+        print("160 dB PSR ON% :", list(zip(s_agc["scales_db"], s_agc["psr_on"])))
+    if s_swp:
+        print("\n--- Decision-Variable Sweeps ---")
+        print("Coarse CFO offset RMSE 6dB (kHz):", {k: round(v, 2) for k, v in s_swp["offset_rmse_6db"].items()})
+        print("Coarse CFO offset RMSE 10dB (kHz):", {k: round(v, 2) for k, v in s_swp["offset_rmse_10db"].items()})
+        print("LTF ratio exact%:", {k: round(v, 1) for k, v in s_swp["ratio_exact_pct"].items()})
+        print("LTF ratio early%:", {k: round(v, 1) for k, v in s_swp["ratio_early_pct"].items()})
+        print("NLOS cp_offset BER:", {k: round(v, 4) for k, v in s_swp["cp_offset_ber"].items()})
+        print("Mode sweep BER @14dB (idx 2):", {k: round(v[2], 4) for k, v in s_swp["mode_ber"].items()})
+    if s_fp_sync:
+        print("\n--- Phase III: Fixed-Point Sync & Quantization ---")
+        print("SQNR round (dB):", {k: round(v, 2) for k, v in s_fp_sync["sqnr_rnd"].items()})
+        print("SQNR trunc (dB):", {k: round(v, 2) for k, v in s_fp_sync["sqnr_trn"].items()})
+        print("STF MAE vs W:", {k: f"{v:.2e}" for k, v in s_fp_sync["stf_mae"].items()})
+        print("LTF MAE vs W:", {k: f"{v:.2e}" for k, v in s_fp_sync["ltf_mae"].items()})
+        print("CFO diff vs W (Hz):", {k: round(v, 2) for k, v in s_fp_sync["cfo_err_w"].items()})
+        print("NCO RMS vs LUT bits:", {k: f"{v:.2e}" for k, v in s_fp_sync["nco_rms_16"].items()})
+        print("10-bit 54Mbps wrap-no-AGC:", list(zip(s_fp_sync["gains_db"], s_fp_sync["psr_no_wrp"])))
+        print("10-bit 54Mbps sat -no-AGC:", list(zip(s_fp_sync["gains_db"], s_fp_sync["psr_no_sat"])))
+        print("10-bit 54Mbps pre-ADC AGC:", list(zip(s_fp_sync["gains_db"], s_fp_sync["psr_agc"])))
+    if s_fp_ber:
+        print("\n--- Phase III: Float vs Fixed BER vs SNR ---")
+        for rate_tag in ("c12", "c54"):
+            print(f"Rate group: {rate_tag}")
+            for label, recs in s_fp_ber[rate_tag].items():
+                vals = [f"{r['snr_db']:.0f}dB:{'<1.46e-4' if r['is_upper_bound'] else f'{r['ber']:.4e}'}" for r in recs]
+                print(f"  {label:8s}: " + " | ".join(vals))
 
 
 if __name__ == "__main__":

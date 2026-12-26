@@ -53,6 +53,10 @@
   ```powershell
   .\.venv\Scripts\pytest.exe tests/test_receiver.py -v
   ```
+- **Run bonus AGC, decision-sweep, and Phase III fixed-point tests:**
+  ```powershell
+  .\.venv\Scripts\pytest.exe tests/test_agc.py tests/test_decision_sweeps.py tests/test_fixed_point.py -v
+  ```
 - **Regenerate all verification figures (`docs/figures/`):**
   ```powershell
   .\.venv\Scripts\python.exe scripts\generate_figures.py
@@ -79,7 +83,9 @@
 | `src/ofdm/sync.py` | Done | Tasks 1–5 complete & verified (`stf_autocorrelation`, `detect_packet`, `estimate_coarse_cfo`, `compensate_cfo`, `ltf_cross_correlation`, `acquire_ltf_timing`, `estimate_fine_cfo`, `cp_correlation`, `estimate_cp_symbol_timing`) |
 | `src/ofdm/equalizer.py` | Done | Task 6 (`remove_cp_and_fft`, `estimate_channel_ltf`, `equalize_zf`, `equalize_mmse`, `track_pilot_phase`) complete & verified |
 | `src/ofdm/decoder.py` | Done | Task 7 (`demap_symbols_soft`, `demap_symbols_hard`, `deinterleave`, `depuncture`, `viterbi_decode`, `parse_signal_bits`, `recover_psdu`) complete & verified |
-| `src/ofdm/receiver.py` | Done | Phase II integrated 8-stage blind receiver (`ReceiverResult`, `ber_upper_bound`, `receive_packet`) complete & verified |
+| `src/ofdm/agc.py` | Done | Optional Bonus (§10): `AgcResult`, `update_agc_step`, `run_agc` (causal EMA + log-domain loop + squelch + lock) |
+| `src/ofdm/receiver.py` | Done | Phase II integrated 9-stage blind receiver (`ReceiverResult`, `ber_upper_bound`, `receive_packet` with Stage 0 AGC) complete & verified |
+| `src/ofdm/fixed_point.py` | Done | Phase III `Qm.n` fixed-point receiver (`QFormat`, `FixedPointConfig`, `quantize`, `*_fixed`, `receive_packet_fixed`) complete & verified |
 | `tests/test_preamble.py` | Done | Unit tests for STF and LTF (`3/3 passed` against Annex G Tables G.3 & G.6) |
 | `tests/test_channel.py` | Done | Unit tests for timing offset, gain, CFO (+ phase), multipath FIR, AWGN, edge cases & Phase 2 Rayleigh PDP (`8/8 passed`) |
 | `tests/test_coding.py` | Done | Unit tests vs. Annex G Tables G.7–G.9 & G.15–G.21 (`5/5 passed`) |
@@ -87,11 +93,14 @@
 | `tests/test_sync.py` | Done | Unit tests for STF detection, coarse CFO/NCO, LTF timing, fine CFO, E2E sync & CP symbol timing/delay-spread (`23/23 passed`) |
 | `tests/test_equalizer.py` | Done | Unit tests for CP/FFT, LTF channel estimation, ZF vs. MMSE, and pilot phase tracking (`5/5 passed`) |
 | `tests/test_decoder.py` | Done | Unit tests for demapping, deinterleaving, depuncturing, Viterbi, SIGNAL parsing, scrambler seed recovery & all-rate multipath decode (`5/5 passed`) |
-| `tests/test_receiver.py` | Done | Phase II system tests: Stages 1–8 smoke, all 7 required §5.1 impairment scenarios, boundary wrap limit & §5.2 BER progression + 95% UCB (`12/12 passed`) |
-| `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
-| `docs/figures/` | Done | Rendered verification figures (`fig1`–`fig5a`, `fig6`, `fig7`, `fig8_cp_symbol_timing`, `fig8_channel_est_and_equalization`, `fig9`, `fig10_phase2_system_tests`, `fig11_phase2_ber_vs_snr`) |
-| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 5 / Phase II integration & BER confidence bounds) |
-| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–12 + Sections 4–5 & unified Section 7 Decision Matrix) |
+| `tests/test_receiver.py` | Done | Phase II system tests: Stages 0–8 smoke, all 7 required §5.1 impairment scenarios, boundary wrap limit & §5.2 BER progression + 95% UCB (`12/12 passed`) |
+| `tests/test_agc.py` | Done | Bonus AGC regulation (`-60..+40 dB`), step convergence, squelch, parameter sweeps & `-120 dB` weak-signal rescue (`5/5 passed`) |
+| `tests/test_decision_sweeps.py` | Done | Controlled sweeps for remaining EDM variables (`offset`, `first_peak_ratio/lookback`, LTF bounds, `energy_eps`, NLOS `cp_offset`, modes) (`7/7 passed`) |
+| `tests/test_fixed_point.py` | Done | Phase III `Qm.n` SQNR, rounding/overflow, NCO LUT, AGC-ADC rescue, §5.1 parity & float-vs-fixed BER sweeps (`6/6 passed`) |
+| `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` (supports `--only`) |
+| `docs/figures/` | Done | Rendered verification figures (`fig1`–`fig15`) |
+| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (complete through Chapters 6–8: Bonus AGC, Decision Sweeps, & Phase III Fixed-Point) |
+| `docs/project_report.md` | Active | Submission-ready technical report (Sections 1–8, embedded Figs. 1–15, complete Engineering Decision Matrix) |
 | `docs/task3_ltf_timing_notes.md` | Done | Complete Task 3 study notes, academic/standard equation sources, and quantitative evidence tables |
 
 ---
@@ -126,19 +135,18 @@
 - [x] **Milestone 5 — Full Receiver Integration & System-Level BER Evaluation (Phase II)** *(COMPLETE — `12/12` M5 tests passed; **`65/65` full suite**)*
   - [x] End-to-end 8-stage blind chain (`src/ofdm/receiver.py`) & all 7 required §5.1 system-level impairment tests + `500–670 kHz` boundary sweep (`fig10_phase2_system_tests.png`)
   - [x] Multi-rate & multi-channel BER vs. SNR curves (`50k–80k` bits/SNR) with exact 95% binomial upper confidence bounds at 0-error points (`fig11_phase2_ber_vs_snr.png`)
-- [ ] **Milestone 6 — Fixed-Point Implementation & Evaluation (Phase III)**
-  - [ ] Fixed-point (`Qm.n`) quantization of samples, correlators/accumulators, phase estimation, and NCO
-  - [ ] Overflow/saturation/rounding analysis and fixed- vs. floating-point performance comparison
-- [ ] **Milestone 7 — Engineering Decision Matrix & Final Report Polish**
-  - [ ] Complete weighted Engineering Decision Matrix (25% of grade) & finalize `docs/project_report.md`
-- [ ] **Post-Project Bonus (+2 marks) — Automatic Gain Control (AGC)** *(DEFERRED — REMIND USER AFTER FINISHING MILESTONE 7)*
-  - [ ] Implement `src/ofdm/agc.py` (`update_agc_step` + `run_agc`: EMA power estimator + log-domain feedback gain loop, `target_power=0.0625`, optional `lock_idx`), unit/integration tests in `tests/test_agc.py`, Fig. 6 plots, and docs.
+- [x] **Milestone 6 — Fixed-Point Implementation & Evaluation (Phase III)** *(COMPLETE — `6/6` fixed-point tests passed; **`83/83` full suite**)*
+  - [x] Fixed-point (`Qm.n`) quantization of samples (`Q2.14`), correlators/accumulators (`Q10.14`), metrics/phase (`Q3.13`), NCO (`20-bit FCW + 10-bit LUT + Q2.14`), post-FFT eq (`Q4.12`) & LLRs (`Q8.8`)
+  - [x] Overflow/saturation/rounding analysis (`round` vs `trunc`, `saturate` vs `wrap`, pre-ADC AGC rescue) and fixed- vs. floating-point BER comparison (`fig14`, `fig15`)
+- [x] **Milestone 7 — Engineering Decision Matrix & Final Report Polish** *(COMPLETE)*
+  - [x] Complete weighted Engineering Decision Matrix (25% of grade), Section 5.4 decision sweeps (`tests/test_decision_sweeps.py`, `fig13`), & full `docs/project_report.md` / `docs/learning_guide.md` polish
+- [x] **Optional Bonus (+2 marks) — Automatic Gain Control (AGC)** *(COMPLETE — `5/5` AGC tests passed)*
+  - [x] Implemented `src/ofdm/agc.py` (`update_agc_step` + `run_agc`: causal EMA power estimator + log-domain feedback loop, `target_power=0.0625`, squelch `min_power=1e-16`), wired as Stage 0 with causal STF freeze in `receive_packet()` & `receive_packet_fixed()`, verified in `tests/test_agc.py` and `fig12_agc_verification.png`.
 
 ---
 
 ## 4. Immediate Next Action
 
-> **Current State:** **Phase I (Milestones 1–4) and Phase II (Milestone 5 — Full Receiver Integration & System-Level BER Evaluation) are COMPLETE!** All **`65/65`** unit and system-level tests pass (`src/ofdm/receiver.py`, `tests/test_receiver.py`), both Phase II verification figures (`fig10_phase2_system_tests.png` and `fig11_phase2_ber_vs_snr.png`) are generated and visually inspected, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are up to date.
+> **Current State:** **ALL Project Phases (Phase I M1–M4, Phase II M5, Decision Sweeps, Phase III Fixed-Point M6, Engineering Decision Matrix & Report M7, and Optional Bonus +2 AGC) are COMPLETE!** All **`83/83`** unit, sweep, system, AGC, and fixed-point tests pass, all 15 verification figures (`fig1`–`fig15`) are rendered, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are up to date on branch `feat/agc-sweeps-and-fixed-point`.
 
-1. **Begin Milestone 6 — Fixed-Point Implementation & Evaluation (Phase III):** Design and evaluate `Qm.n` fixed-point quantization for received complex samples, STF/LTF/CP correlators & accumulators, CFO phase estimation, and NCO complex phasors; compare rounding/saturation behavior and fixed- vs. floating-point BER.
-2. **Post-Project Reminder:** Once Milestones 6–7 are complete, remind the user to implement the **Optional Bonus (+2 marks) AGC** module (`src/ofdm/agc.py`).
+1. **Final User Review & Merge:** Review the local commits on `feat/agc-sweeps-and-fixed-point` (`git log main..HEAD --stat`) and merge/push to `origin` when ready for CIE 478 submission.

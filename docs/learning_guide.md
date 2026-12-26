@@ -555,3 +555,43 @@ $$P(0\text{ errors} \mid \text{BER} = p) = (1 - p)^N = 0.05 \implies p_{\text{up
 - For $N = 80{,}000$ bits (Rayleigh curve): `ber_upper_bound(80_000, 0.95) = 3.74e-5`.
 - On `fig11_phase2_ber_vs_snr.png`, we plot these points as open downward triangles (`▼`) so the reader sees both the exact bound and the direction ("true BER lies below this marker").
 - At very low SNR (`0–2 dB`), whenever STF misses a packet or `SIGNAL` fails validation, we count `50%` random bit errors (`500 / 1,000`) instead of hiding dropped packets—ensuring our end-to-end effective BER curves stay completely honest. And comparing `24 Mbps` Full Blind RX against an Ideal-Sync reference proves our entire synchronization front-end costs **`< 0.3 dB`** SNR loss!
+
+---
+
+## Chapter 6: Optional Bonus — Automatic Gain Control (`src/ofdm/agc.py`)
+
+In real wireless hardware, two packets arriving from across a room versus across a parking lot can differ by **$60\text{–}100\text{ dB}$ in voltage** ($1{,}000\times$ to $100{,}000\times$)! Without an AGC front-end:
+- **Too weak ($-120\text{ dB}$):** Sample energy falls below the correlator's `energy_eps = 1e-12` noise guard (or below an ADC's smallest step size $\Delta = 2^{-n}$), so packet detection misses completely.
+- **Too strong ($+20\text{ dB}$):** Samples smash past the fixed-point ADC ceiling (`±2.0`), causing severe clipping or two's-complement wrap-around!
+
+### 6.1 Why `target_power = 0.0625` (`-12 dBFS`)?
+An OFDM signal sums 52 independent subcarriers, so by the Central Limit Theorem its waveform looks Gaussian with a **Peak-to-Average Power Ratio (PAPR) of ~10–12 dB** (occasional spikes reach $3.5\text{–}4\times$ the RMS amplitude). Setting `target_power = 0.0625` means $\text{RMS} = \sqrt{0.0625} = 0.25$, leaving **$4\times$ ($12\text{ dB}$) linear headroom** before clipping at $\pm 1.0$ (or $8\times$ before `Q2.14` `±2.0`).
+
+### 6.2 Causal Power Estimation, Squelch, and the Log-Domain Gain Loop
+1. **Squelch (`min_power = 1e-16`):** During digital silence (`r[n] == 0`), multiplying by any finite gain gives `0`. Without a squelch floor, the AGC would keep cranking `gain` up toward $+\infty$ during idle gaps, causing a catastrophic explosion on sample 0 of the packet! Freezing when $|r[n]|^2 < 10^{-16}$ and bootstrapping `p_in = |r[n]|^2` on wake-up keeps idle gain rock-solid.
+2. **Causal Input-Power EMA + Gain Compensation:** Instead of waiting for slow output-power feedback to forget stale gains, we smooth the **raw input power** ($P_{\text{in}}[n] = (1 - \alpha)P_{\text{in}}[n-1] + \alpha |r[n]|^2$, $\alpha = 0.125$) and multiply by $g[n]^2$ to predict $\widehat{P}_{\text{out}}[n] = g[n]^2 P_{\text{in}}[n]$ instantaneously!
+3. **Why Log-Domain Updates Beat Linear Loops:** A linear rule $g[n+1] = g[n] + \mu(P_{\text{target}} - \widehat{P}_{\text{out}}[n])$ changes gain by tiny steps on weak signals (stalling at $-40\text{ dB}$) and gigantic negative steps on strong signals (slamming into `min_gain` at $+30\text{ dB}$). Updating in **log space** ($\ln g[n+1] = \ln g[n] + \frac{\mu}{2}\ln(P_{\text{target}}/\widehat{P}_{\text{out}}[n])$) makes the step size strictly proportional in **dB**, so $-60\text{ dB}$, $0\text{ dB}$, and $+40\text{ dB}$ signals all settle in the **exact same `< 20` samples** with zero overshoot!
+4. **Why Positive Real Gain Preserves CFO Phase & Why We Freeze on STF Confirmation:** Multiplying $r[n]$ by a real positive number $g[n] > 0$ does not change sample angles, so `arg(P(d))` stays unbiased. However, letting gain keep wobbling during `DATA` symbols modulates `16-QAM` / `64-QAM` ring amplitudes relative to `LTF` $\widehat{H}[k]$. Freezing $g[n]$ permanently at `confirm_idx` locks one constant gain across `LTF`, `SIGNAL`, and every `DATA` symbol (`fig12_agc_verification.png`).
+
+---
+
+## Chapter 7: Decision-Variable Sweeps (`tests/test_decision_sweeps.py`, `fig13`)
+
+For the engineering discussion, [`tests/test_decision_sweeps.py`](../tests/test_decision_sweeps.py) sweeps every remaining tunable parameter not already covered in Phase I:
+- **Coarse CFO `offset = 32`:** `offset = 0` starts inside pre-packet noise (`10.32 kHz` RMSE @ 6 dB), while `offset = 112` spills out the end of STF into LTF $\text{GI}_2$ (`18.43 kHz` @ 6 dB). `offset = 32` sits safely inside the flat plateau (`5.47 kHz` @ 10 dB).
+- **LTF `first_peak_ratio = 0.40` & `lookback = 16`:** Over 250 random $50\text{ ns}$ Rayleigh NLOS draws, `0.15` triggers `6.0%` false early locks, `1.0` (`argmax`) drops to `69.2%` exact $T_1$, while `0.40` hits `86.4%` exact $T_1$ with `0.0%` early triggers. Increasing `lookback` to `64` fails catastrophically (`-62` samples) by grabbing the $\text{GI}_2$ overlap sidelobe!
+- **Matched `cp_offset` Backoff in Late-Locked NLOS:** When weak Tap 0 pulls LTF `+4` samples late on an `8`-sample channel, `cp_offset = 0` hits previous-symbol echoes (`BER = 0.0502`), `cp_offset = 16` spills 4 samples into the next symbol (`BER = 0.3595`), and matched `cp_offset` in `[4, 12]` stays error-free (`<= 1e-4`).
+
+---
+
+## Chapter 8: Phase III — Fixed-Point (`Qm.n`) Receiver (`src/ofdm/fixed_point.py`)
+
+In Phase III, we replace floating-point registers with signed two's-complement `Qm.n` numbers (`m` integer bits including sign, `n` fractional bits, `W = m + n` total bits, step $\Delta = 2^{-n}$) while keeping the 64-point FFT floating-point per CIE 478 §6:
+- **Register Sizing Rules We Discovered:**
+  1. **Input samples (`Q2.14`, $W=16$):** Range `[-2, +2)` gives `18.1 dB` headroom above `-12 dBFS` AGC RMS (`0.25`) and `88.84 dB` SQNR (`+6.02 dB` per fractional bit).
+  2. **MAC accumulators (`Q10.14`, $W=24$):** Summing 64 complex products grows magnitudes up to $64\times$ ($\log_2 64 = 6$ extra integer bits) — giving `Q10.14` 8 guard bits above `Q2` products for **zero overflows**.
+  3. **Metrics & Phase (`Q3.13`, $W=16$):** Dual LTF score reaches `2.0` and `arg()` reaches $\pm \pi \approx \pm 3.1416\text{ rad}$ — both overflow `Q2.14` (`[-2, +2)`), so `m = 3` (`[-4, +4)`) is mandatory!
+  4. **NCO (`20-bit FCW + 10-bit LUT + Q2.14`):** Integer modulo-$2^{20}$ phase accumulator gives $19.07\text{ Hz}$ frequency steps, and a 1024-entry `Q2.14` (exact $\pm 1.0$) trig LUT hits `-67.6 dB` RMS error.
+  5. **Soft Demapper LLRs (`Q8.8`, $W=16$):** Because AGC makes $|\widehat{H}[k]|^2 \approx 4.92$, outer 64-QAM PAM-8 soft metrics reach `~80–110`, overflowing `Q6.10` (`[-32, +32)`) — making `Q8.8` (`[-128, +128)`) essential so `wrap` never flips bit signs!
+- **Rounding vs. Truncation & Saturation vs. Wrap:** Rounding (`np.rint`) beats floor truncation by `~6 dB` SQNR (`0.2–0.3 dB` BER gain on 10-bit 64-QAM), saturation prevents catastrophic sign inversion on overflow, and **pre-ADC AGC** rescues 10-bit `wrap` receivers across `-40 dB` to `+25 dB` (`fig14`, `fig15`).
+- **Float vs. Fixed BER Verdict:** `W = 16` matches `Float64` within **`< 0.05 dB`** across `12 Mbps` QPSK and `54 Mbps` 64-QAM (`0`-sample timing parity across all 7 §5.1 tests), `W = 12` stays within `< 0.1 dB`, `W = 8` loses `~1.0–1.5 dB` on 64-QAM, and `W = 6` fails completely.

@@ -11,7 +11,7 @@ Practical wireless OFDM receivers do not observe frame-aligned, frequency-locked
 This project builds and evaluates a complete IEEE 802.11a baseband simulation and receiver chain across three phases:
 
 1. **Phase I — Independent Algorithm Development & Unit Testing:** Modular design and controlled verification of packet detection, coarse/fine CFO estimation, packet & symbol timing synchronization, channel estimation/equalization, and Viterbi data recovery against known ground truth.
-2. **Phase II — Full Receiver Integration & System-Level Evaluation:** End-to-end 9-stage receiver integration evaluated under combined timing offsets, CFO, multipath fading, and AWGN (BER vs. SNR with statistical confidence bounds).
+2. **Phase II — Full Receiver Integration & System-Level Evaluation:** End-to-end 9-stage receiver integration (including Stage 0 Optional Bonus AGC) evaluated under combined timing offsets, CFO, multipath fading, and AWGN (BER vs. SNR with statistical confidence bounds).
 3. **Phase III — Fixed-Point Implementation & Hardware Trade-Off Analysis:** Quantization (`Qm.n`) of input samples, correlators/accumulators, phase estimators, and NCOs, analyzing word-length/saturation/rounding effects alongside an **Engineering Decision Matrix**.
 
 ---
@@ -74,9 +74,10 @@ flowchart LR
 | **M2 — Sync Front-End** | STF packet detection, Coarse CFO ($\pm 625\text{ kHz}$), optional AGC | False-alarm / missed-detection tests, CFO wrap-around & AWGN accuracy | **Complete** (`9/9` sync tests; `29/29` suite passing; optional AGC deferred until post-project) |
 | **M3 — Fine Sync & Timing** | LTF cross-correlation timing, Fine CFO ($\pm 156.25\text{ kHz}$), CP symbol timing | Sample-accurate boundary detection, Fine CFO accuracy & multipath FFT window analysis | **Complete** (`23/23` sync tests; `43/43` pre-M4 suite) |
 | **M4 — Channel Est. & Decoding** | LTF $\widehat{H}[k]$, ZF/MMSE equalization, pilot tracking, Viterbi & descrambler | Multipath constellation recovery & error-free bit decoding across all 8 rates | **Complete** (`10/10` M4 tests; **`53/53` full suite passing**) |
-| **M5 — System Integration (Phase II)** | End-to-end 8-stage chain (`receiver.py`), 7 system-level impairment tests & BER vs. SNR | 100% PSDU lock across Tests 1–7, `< 0.3 dB` sync loss, BER vs. SNR + 95% UCB (`fig10`, `fig11`) | **Complete** (`12/12` receiver tests; **`65/65` full suite passing**) |
-| **M6 — Fixed-Point (`Qm.n`) (Phase III)** | Quantized datapath, correlators, phase est., and NCO | Fixed- vs. floating-point BER & resource/precision trade-offs | Planned |
-| **M7 — Decision Matrix & Final Report** | Weighted Engineering Decision Matrix & final report polish | Formal CIE 478 report submission | Planned |
+| **M5 — System Integration (Phase II)** | End-to-end chain (`receiver.py`), 7 system-level impairment tests, BER vs. SNR & decision sweeps | 100% PSDU lock across Tests 1–7, `< 0.3 dB` sync loss, 7 extra decision sweeps (`fig10`, `fig11`, `fig13`) | **Complete** (`12/12` receiver + `7/7` sweep tests) |
+| **M6 — Fixed-Point (`Qm.n`) (Phase III)** | Quantized datapath (`fixed_point.py`), MACs, phase est., NCO LUT & float-vs-fixed BER | `< 0.05 dB` BER loss at `W=16`, `0` overflows, full §5.1 parity & `W=6..16` sweeps (`fig14`, `fig15`) | **Complete** (`6/6` fixed-point tests passing) |
+| **M7 — Decision Matrix & Final Report** | Weighted Engineering Decision Matrix, complete Sections 3–8 & learning guide | Formal CIE 478 submission ready across all 4 project documents | **Complete** (**`83/83` full suite passing**) |
+| **Bonus (+2) — Automatic Gain Control** | Stage 0 causal EMA + log-domain AGC (`agc.py`) with STF-confirmation freeze | `±0.05 dB` regulation across `100 dB`, `-120 dB` weak-signal rescue, `0` FA (`fig12`) | **Complete** (`5/5` AGC tests passing) |
 
 ---
 
@@ -93,7 +94,9 @@ flowchart LR
 │   ├── sync.py               # STF detection, coarse/fine CFO, LTF timing & CP symbol timing (Tasks 1-5)
 │   ├── equalizer.py          # CP/FFT, LTF channel & noise est., ZF/MMSE equalizers & pilot tracking (Task 6)
 │   ├── decoder.py            # Soft/hard demapping, deinterleaver, depuncturing, K=7 Viterbi & descrambler (Task 7)
-│   └── receiver.py           # Phase II integrated 8-stage blind receiver (receive_packet, ber_upper_bound)
+│   ├── agc.py                # Bonus Task (§10): Causal EMA + log-domain Stage 0 Automatic Gain Control
+│   ├── receiver.py           # Phase II integrated 9-stage blind receiver (receive_packet, ber_upper_bound)
+│   └── fixed_point.py        # Phase III Qm.n fixed-point sync, NCO LUT, & receive_packet_fixed()
 ├── tests/
 │   ├── test_preamble.py      # Unit tests verified against IEEE 802.11a-1999 Annex G (Tables G.3 & G.6)
 │   ├── test_channel.py       # Unit tests for timing, gain, CFO (+ phase), multipath, AWGN, validation & Rayleigh PDP
@@ -102,11 +105,14 @@ flowchart LR
 │   ├── test_sync.py          # Unit tests for STF detection, L/gamma/K sweeps, coarse/fine CFO, LTF & CP timing (23/23)
 │   ├── test_equalizer.py     # Unit tests for CP/FFT, LTF channel est., ZF vs. MMSE & pilot phase tracking (5/5)
 │   ├── test_decoder.py       # Unit tests for demapper, deinterleaver, Viterbi, SIGNAL parser & PSDU recovery (5/5)
-│   └── test_receiver.py      # Phase II integrated receiver tests: 7 system tests, boundary sweep & BER UCB (12/12)
+│   ├── test_receiver.py      # Phase II integrated receiver tests: 7 system tests, boundary sweep & BER UCB (12/12)
+│   ├── test_agc.py           # Bonus AGC regulation, step response, squelch & 120 dB receiver integration (5/5)
+│   ├── test_decision_sweeps.py # Comprehensive parameter sweeps for remaining EDM variables (7/7)
+│   └── test_fixed_point.py   # Phase III Qm.n SQNR, overflow, NCO LUT, §5.1 parity & float-vs-fixed BER (6/6)
 ├── scripts/
-│   └── generate_figures.py   # Renders report verification plots into docs/figures/
+│   └── generate_figures.py   # Renders report verification plots into docs/figures/ (supports --only filter)
 ├── docs/
-│   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig11)
+│   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig15)
 │   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
 │   ├── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
 │   └── task3_ltf_timing_notes.md  # Study notes, equation sources & quantitative evidence for Task 3

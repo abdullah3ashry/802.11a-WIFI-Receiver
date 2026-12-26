@@ -974,8 +974,12 @@ def receive_packet_fixed(
     csi_weights = np.abs(h_data) ** 2
     pilot_weights = np.abs(h_pilot) ** 2
     if cfg.quantize_post_fft:
-        csi_weights = quantize(csi_weights, cfg.eq_fmt, stats=_get_stat(stats, "eq"))  # type: ignore[assignment]
-        pilot_weights = quantize(pilot_weights, cfg.eq_fmt, stats=_get_stat(stats, "eq"))  # type: ignore[assignment]
+        csi_weights = np.maximum(
+            quantize(csi_weights, cfg.acc_fmt, stats=_get_stat(stats, "eq")), 0.0
+        )
+        pilot_weights = np.maximum(
+            quantize(pilot_weights, cfg.acc_fmt, stats=_get_stat(stats, "eq")), 0.0
+        )
 
     def _equalize_and_track(sym_80: np.ndarray, symbol_index: int) -> np.ndarray:
         _, rx_data, rx_pilots = remove_cp_and_fft(sym_80, cp_offset=cp_offset)
