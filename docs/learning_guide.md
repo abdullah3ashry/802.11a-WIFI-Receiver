@@ -515,3 +515,43 @@ Reverses `interleave()` (`src/ofdm/coding.py`) in exact reverse order ($P_2^{-1}
 #### `SIGNAL` Validation & Blind Scrambler Seed Recovery (`parse_signal_bits` & `recover_psdu`)
 - **`parse_signal_bits()`** extracts `rate_mbps`, `length_bytes`, and an `is_valid` flag verifying valid `RATE` code, reserved bit `0`, `1 <= length <= 4095`, even parity (bit 17), and 6 zero `SIGNAL TAIL` bits.
 - **`recover_psdu()`** exploits the 16 all-zero `SERVICE` bits: the first 7 scrambled bits equal the LFSR state after 7 shifts, so rewinding $S(x) = x^7 + x^4 + 1$ backward 7 steps (`reg = [reg[6] ^ reg[2]] + reg[:6]`) recovers the exact 7-bit `scrambler_seed` (`1..127`) automatically without hardcoding, calls `scramble()` to descramble, and repacks the `length_bytes` PSDU octets LSB-first.
+
+---
+
+## Chapter 5: Milestone 5 — Full Receiver Integration & System-Level Evaluation (Phase II)
+
+In Phase I, every module was tested in isolation with clean ground-truth inputs. In **Phase II (`src/ofdm/receiver.py`)**, we remove all training wheels: `receive_packet(signal)` receives only raw noisy I/Q samples and must discover packet arrival time, coarse & fine CFO, channel frequency response, data rate, payload length, and scrambler seed completely blindly.
+
+### 5.1 How the 8 Stages Hand Off Exact Sample Indices
+
+```text
+raw rx ─► [1. STF detect_packet] ─► stf_start_idx (~19-20 samp early on delayed pkts)
+       ─► [2. Coarse CFO + NCO]  ─► rx_coarse (residual CFO ~1-3 kHz)
+       ─► [3. Bounded LTF timing in [stf_start+100, stf_start+280)] ─► exact t1_idx, t2_idx = t1_idx + 64
+       ─► [4. Fine CFO on T1/T2 + NCO] ─► rx_fine (residual CFO < 1.2 kHz)
+       ─► [5. LTF Channel Est. at t1_idx - early_shift] ─► H_hat[k], noise_var
+       ─► [6. SIGNAL decode at sig_start = t1_idx + 128] ─► rate_mbps, length_bytes, signal_valid
+       ─► [7. CP timing check post-T2] ─► cp_sym_start_idx (confirms 80-sample grid)
+       ─► [8. DATA loop (m = 1..n_data_syms) -> Viterbi -> blind descramble] ─► exact PSDU bytes!
+```
+
+Three subtle wiring details make the whole chain click cleanly:
+1. **Why Stage 1 Triggers ~20 Samples Early (`stf_start - d0 ≈ -20`), Yet Stage 3 Hits `0` Error:** When leading idle zeros sit before the packet, the sliding 32-sample STF window crosses $\gamma = 0.40$ on the rising edge *before* it reaches sample `d0`. Because Stage 3 searches `[stf_start + 100, stf_start + 280)`, the true `T1 = d0 + 192` lands comfortably right in the middle of that search box and snaps cleanly to `0`-sample error!
+2. **Matched Early Backoff (`early_shift = 16 - cp_offset`):** If you shift the OFDM FFT window earlier inside the CP (`cp_offset < 16`), every subcarrier rotates by $e^{-j 2\pi k \cdot \text{early\_shift} / 64}$. Applying the exact same `early_shift` to `T1` and `T2` inside $\text{GI}_2$ causes `estimate_channel_ltf()` to absorb that phase ramp automatically!
+3. **`SIGNAL` vs. `DATA` Viterbi Termination:** `SIGNAL` is always 24 bits ending in 6 zero tail bits (`terminated=True`, forces traceback from state `0`). `DATA` appends scrambled `PAD` bits *after* the 6 zero tail bits, so the encoder does not end at state `0` (`terminated=False`, traces back from `argmax(path_metrics)`).
+
+### 5.2 What the 7 System-Level Tests (§5.1) & Boundary Sweep Prove
+
+- **Tests 1–6b (`fig10_phase2_system_tests.png`):** Across ideal, AWGN (`15 dB`), timing-only (`d0 = 250`), CFO-only (`+250 kHz`), timing+CFO (`-280 kHz`), combined AWGN+timing+CFO, and 4-tap multipath (`18 dB`), every single test hits **`0`-sample `T1` error**, **`0`-sample CP error**, **`~2.5–2.8x` CFO RMS reduction** from Stage 4 Fine CFO, and **`100.0%` exact PSDU recovery** across `30/30` trials.
+- **Test 7 (`±590 kHz` & Boundary Sweep):** Proves `100.0%` recovery all the way up to **`+620 kHz`** (`99.2%` of the theoretical $\pm f_s/(2\cdot 16) = \pm 625\text{ kHz}$ ceiling), `56.7%` right on `+625 kHz` (noise tips half the angles past $\pm\pi$), and `0.0%` above `+635 kHz` (where `+660 kHz` aliases to `-590 kHz`).
+
+### 5.3 BER vs. SNR & Why Zero Errors Never Means "BER = 0" (`ber_upper_bound`)
+
+Suppose you transmit $N = 50{,}000$ bits at high SNR and observe **zero** bit errors. Can you claim `BER = 0`? **No!** Maybe the true BER is $p = 10^{-5}$ and you simply got lucky.
+
+To compute a rigorous **95% upper confidence bound**, ask: *what is the largest true BER $p$ that still has at least a $5\%$ chance of producing $0$ errors in $N$ independent bits?*
+$$P(0\text{ errors} \mid \text{BER} = p) = (1 - p)^N = 0.05 \implies p_{\text{upper},95\%} = 1 - 0.05^{1/N} \approx \frac{\ln(20)}{N} \approx \frac{3}{N}$$
+- For $N = 50{,}000$ bits: `ber_upper_bound(50_000, 0.95) = 5.99e-5` (we can say with 95% confidence that `BER < 5.99e-5`).
+- For $N = 80{,}000$ bits (Rayleigh curve): `ber_upper_bound(80_000, 0.95) = 3.74e-5`.
+- On `fig11_phase2_ber_vs_snr.png`, we plot these points as open downward triangles (`▼`) so the reader sees both the exact bound and the direction ("true BER lies below this marker").
+- At very low SNR (`0–2 dB`), whenever STF misses a packet or `SIGNAL` fails validation, we count `50%` random bit errors (`500 / 1,000`) instead of hiding dropped packets—ensuring our end-to-end effective BER curves stay completely honest. And comparing `24 Mbps` Full Blind RX against an Ideal-Sync reference proves our entire synchronization front-end costs **`< 0.3 dB`** SNR loss!

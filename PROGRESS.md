@@ -49,6 +49,10 @@
   ```powershell
   .\.venv\Scripts\pytest.exe tests/test_decoder.py -v
   ```
+- **Run integrated receiver system tests (`src/ofdm/receiver.py`):**
+  ```powershell
+  .\.venv\Scripts\pytest.exe tests/test_receiver.py -v
+  ```
 - **Regenerate all verification figures (`docs/figures/`):**
   ```powershell
   .\.venv\Scripts\python.exe scripts\generate_figures.py
@@ -75,6 +79,7 @@
 | `src/ofdm/sync.py` | Done | Tasks 1–5 complete & verified (`stf_autocorrelation`, `detect_packet`, `estimate_coarse_cfo`, `compensate_cfo`, `ltf_cross_correlation`, `acquire_ltf_timing`, `estimate_fine_cfo`, `cp_correlation`, `estimate_cp_symbol_timing`) |
 | `src/ofdm/equalizer.py` | Done | Task 6 (`remove_cp_and_fft`, `estimate_channel_ltf`, `equalize_zf`, `equalize_mmse`, `track_pilot_phase`) complete & verified |
 | `src/ofdm/decoder.py` | Done | Task 7 (`demap_symbols_soft`, `demap_symbols_hard`, `deinterleave`, `depuncture`, `viterbi_decode`, `parse_signal_bits`, `recover_psdu`) complete & verified |
+| `src/ofdm/receiver.py` | Done | Phase II integrated 8-stage blind receiver (`ReceiverResult`, `ber_upper_bound`, `receive_packet`) complete & verified |
 | `tests/test_preamble.py` | Done | Unit tests for STF and LTF (`3/3 passed` against Annex G Tables G.3 & G.6) |
 | `tests/test_channel.py` | Done | Unit tests for timing offset, gain, CFO (+ phase), multipath FIR, AWGN, edge cases & Phase 2 Rayleigh PDP (`8/8 passed`) |
 | `tests/test_coding.py` | Done | Unit tests vs. Annex G Tables G.7–G.9 & G.15–G.21 (`5/5 passed`) |
@@ -82,10 +87,11 @@
 | `tests/test_sync.py` | Done | Unit tests for STF detection, coarse CFO/NCO, LTF timing, fine CFO, E2E sync & CP symbol timing/delay-spread (`23/23 passed`) |
 | `tests/test_equalizer.py` | Done | Unit tests for CP/FFT, LTF channel estimation, ZF vs. MMSE, and pilot phase tracking (`5/5 passed`) |
 | `tests/test_decoder.py` | Done | Unit tests for demapping, deinterleaving, depuncturing, Viterbi, SIGNAL parsing, scrambler seed recovery & all-rate multipath decode (`5/5 passed`) |
+| `tests/test_receiver.py` | Done | Phase II system tests: Stages 1–8 smoke, all 7 required §5.1 impairment scenarios, boundary wrap limit & §5.2 BER progression + 95% UCB (`12/12 passed`) |
 | `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` |
-| `docs/figures/` | Done | Rendered verification figures (`fig1`–`fig5a`, `fig6`, `fig7`, `fig8_cp_symbol_timing`, `fig8_channel_est_and_equalization`, `fig9_decoder_viterbi_verification`) |
-| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 3 Tasks 3–5 & Milestone 4 Tasks 6–7) |
-| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–10 + Sections 4.1–4.7 & unified Section 7 Decision Matrix) |
+| `docs/figures/` | Done | Rendered verification figures (`fig1`–`fig5a`, `fig6`, `fig7`, `fig8_cp_symbol_timing`, `fig8_channel_est_and_equalization`, `fig9`, `fig10_phase2_system_tests`, `fig11_phase2_ber_vs_snr`) |
+| `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (updated through Milestone 5 / Phase II integration & BER confidence bounds) |
+| `docs/project_report.md` | Active | Submission-ready technical report draft (embedded Figs. 1–12 + Sections 4–5 & unified Section 7 Decision Matrix) |
 | `docs/task3_ltf_timing_notes.md` | Done | Complete Task 3 study notes, academic/standard equation sources, and quantitative evidence tables |
 
 ---
@@ -117,9 +123,9 @@
 - [x] **Milestone 4 — Channel Estimation, Equalization & Data Recovery (Phase I Tasks 6 & 7)** *(COMPLETE — `10/10` M4 tests passed; **`53/53` full suite**)*
   - [x] Task 6: LTF channel estimation ($\widehat{H}[k]$ + $\widehat{\sigma}_n^2$) and frequency-domain equalization (`remove_cp_and_fft`, `estimate_channel_ltf`, `equalize_zf`, `equalize_mmse`, `track_pilot_phase`; `5/5` passed)
   - [x] Task 7: `SIGNAL` & `DATA` demapping, deinterleaving, depuncturing, $K=7$ Viterbi decoding, header parsing, and blind scrambler seed recovery (`demap_symbols_soft/hard`, `deinterleave`, `depuncture`, `viterbi_decode`, `parse_signal_bits`, `recover_psdu`; `5/5` passed)
-- [ ] **Milestone 5 — Full Receiver Integration & System-Level BER Evaluation (Phase II)**
-  - [ ] End-to-end 9-stage chain integration & 7 required system-level impairment tests
-  - [ ] BER vs. SNR curve with statistical upper confidence bounds when 0 bit errors occur
+- [x] **Milestone 5 — Full Receiver Integration & System-Level BER Evaluation (Phase II)** *(COMPLETE — `12/12` M5 tests passed; **`65/65` full suite**)*
+  - [x] End-to-end 8-stage blind chain (`src/ofdm/receiver.py`) & all 7 required §5.1 system-level impairment tests + `500–670 kHz` boundary sweep (`fig10_phase2_system_tests.png`)
+  - [x] Multi-rate & multi-channel BER vs. SNR curves (`50k–80k` bits/SNR) with exact 95% binomial upper confidence bounds at 0-error points (`fig11_phase2_ber_vs_snr.png`)
 - [ ] **Milestone 6 — Fixed-Point Implementation & Evaluation (Phase III)**
   - [ ] Fixed-point (`Qm.n`) quantization of samples, correlators/accumulators, phase estimation, and NCO
   - [ ] Overflow/saturation/rounding analysis and fixed- vs. floating-point performance comparison
@@ -132,7 +138,7 @@
 
 ## 4. Immediate Next Action
 
-> **Current State:** **Phase I (Milestones 1–4, Tasks 1–7) is COMPLETE!** Synchronization (`src/ofdm/sync.py`, `23/23`), channel estimation & equalization (`src/ofdm/equalizer.py`, `5/5`), Viterbi data recovery (`src/ofdm/decoder.py`, `5/5`), transmitter & channel (`20/20` — full repo suite **`53/53` passed**), all verification figures, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are up to date.
+> **Current State:** **Phase I (Milestones 1–4) and Phase II (Milestone 5 — Full Receiver Integration & System-Level BER Evaluation) are COMPLETE!** All **`65/65`** unit and system-level tests pass (`src/ofdm/receiver.py`, `tests/test_receiver.py`), both Phase II verification figures (`fig10_phase2_system_tests.png` and `fig11_phase2_ber_vs_snr.png`) are generated and visually inspected, and all four project documents (`PROGRESS.md`, `README.md`, `docs/learning_guide.md`, `docs/project_report.md`) are up to date.
 
-1. **Begin Milestone 5 — Full Receiver Integration (Phase II):** Wire Stages 1–9 end-to-end (`t1_hat` hands `rx_fine[t1_hat : t1_hat + 64]` and `[t1_hat + 64 : t1_hat + 128]` into `estimate_channel_ltf`, followed by `SIGNAL` at `t1_hat + 128`) and run the 7 system-level tests + BER vs. SNR evaluation with 95% statistical confidence upper bounds.
-2. **Post-Project Reminder:** Once Milestones 5–7 are complete, remind the user to implement the **Optional Bonus (+2 marks) AGC** module (`src/ofdm/agc.py`).
+1. **Begin Milestone 6 — Fixed-Point Implementation & Evaluation (Phase III):** Design and evaluate `Qm.n` fixed-point quantization for received complex samples, STF/LTF/CP correlators & accumulators, CFO phase estimation, and NCO complex phasors; compare rounding/saturation behavior and fixed- vs. floating-point BER.
+2. **Post-Project Reminder:** Once Milestones 6–7 are complete, remind the user to implement the **Optional Bonus (+2 marks) AGC** module (`src/ofdm/agc.py`).
