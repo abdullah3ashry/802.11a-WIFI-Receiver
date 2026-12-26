@@ -1,7 +1,8 @@
-# CIE 478 Technical Report (Draft): Synchronized IEEE 802.11a OFDM Receiver
+# CIE 478 Technical Report: Synchronized IEEE 802.11a OFDM Receiver
 
 **Course:** CIE 478 – Advanced Wireless Communication Systems (Fall 2026)  
 **Project:** Synchronized OFDM Receiver Design — Algorithms, Verification, and Fixed-Point Implementation  
+**Authors:** Abdullah Ahmed (202200206), Mohamed Ali (202200594), Ahmed Amgad (202200393)  
 **Reference Standard:** IEEE Std 802.11a-1999 (Clause 17 & Annex G)
 
 ---
@@ -113,7 +114,7 @@ To complete the Milestone 1 reference baseband transmitter, constellation mappin
 The complete synchronized IEEE 802.11a OFDM receiver is organized as a modular 9-stage baseband chain implemented in floating-point ([`src/ofdm/receiver.py`](../src/ofdm/receiver.py)) and mirrored in configurable signed two's-complement `Qm.n` fixed-point arithmetic ([`src/ofdm/fixed_point.py`](../src/ofdm/fixed_point.py)):
 
 ```text
-raw r[n] ─► [0. AGC (src/ofdm/agc.py)] ─► [ADC Q2.14] ─► [1. STF Plateau Detect]
+raw r[n] ─► [0. AGC (src/ofdm/agc.py)] ─► [ADC Q2.8] ─► [1. STF Plateau Detect]
          ─► [2. Coarse CFO + NCO] ─► [3. Bounded LTF Timing] ─► [4. Fine CFO + NCO]
          ─► [5. CP Removal & 64-pt FFT (float)] ─► [6. LTF H_hat[k] & sigma_n^2]
          ─► [7. ZF/MMSE Eq. + 4-Pilot CPE + CP Check] ─► [8. Soft CSI Viterbi + Blind LFSR]
@@ -280,9 +281,9 @@ Unlike the known deterministic LTF preamble, a single 16-sample CP correlates un
   2. **Delay Spread vs. Valid 64-pt FFT Window (`EVM` Analysis):** Under a causal 5-tap channel ($D = 4 \le N_{\text{CP}} = 16$), every FFT window offset $\in [4, 16]$ achieves exact zero-ISI circular convolution (`EVM <= 0.0001%`), whereas sampling too early (`offset = 0 < D`, `EVM = 10.61%`) or too late (`offset = 18 > N_CP`, `EVM = 31.04%`) incurs severe ISI/ICI; an excessive channel with $D = 20 > N_{\text{CP}}$ leaves **no** ISI-free window (`min EVM = 27.50%`).
   3. **Interference Immunity (`normalized` vs. `magnitude`):** Under a $25\times$ pre-symbol broadband burst (`[d0+260:d0+315]` at $10\text{ dB}$ SNR), `metric_mode="magnitude"` triggers falsely inside the burst (`-64` samples error), whereas `metric_mode="normalized"` remains locked at `0`-sample error.
 
-![Figure 8: CP Sliding Correlation, Multi-Symbol Averaging RMSE, Delay-Spread FFT Window EVM, and Normalized vs. Magnitude Burst Immunity](figures/fig8_cp_symbol_timing.png)
+![Figure 8a: CP Sliding Correlation, Multi-Symbol Averaging RMSE, Delay-Spread FFT Window EVM, and Normalized vs. Magnitude Burst Immunity](figures/fig8_cp_symbol_timing.png)
 
-*Figure 8 Explanation:* Top-left: $6$-symbol averaging suppresses spurious single-symbol fluctuations and aligns cleanly on the $80$-sample OFDM symbol grid ($d = 470, 550, 630$). Top-right: Averaging $\ge 6$ symbols drives timing RMSE below `0.08` samples even at $5\text{ dB}$ SNR, with energy-normalized $M_{\text{CP}}$ strictly outperforming unnormalized $|P_{\text{CP}}|$. Bottom-left: Empirical proof of the cyclic prefix condition—for maximum channel lag $D = 4 \le N_{\text{CP}}$, all FFT offsets in $[4, 16]$ sit on a zero-ISI plateau ($\le 10^{-4}\%$ EVM), while exceeding the CP ($D = 20$) yields an irreducible $27.5\%$ EVM floor. Bottom-right: Energy normalization prevents a $25\times$ broadband interference spike before `SIGNAL` from pulling the symbol detector off $d = 470$ (`-64` error with raw $|P_{\text{CP}}|$ vs. `0` with $M_{\text{CP}}$).
+*Figure 8a Explanation:* Top-left: $6$-symbol averaging suppresses spurious single-symbol fluctuations and aligns cleanly on the $80$-sample OFDM symbol grid ($d = 470, 550, 630$). Top-right: Averaging $\ge 6$ symbols drives timing RMSE below `0.08` samples even at $5\text{ dB}$ SNR, with energy-normalized $M_{\text{CP}}$ strictly outperforming unnormalized $|P_{\text{CP}}|$. Bottom-left: Empirical proof of the cyclic prefix condition—for maximum channel lag $D = 4 \le N_{\text{CP}}$, all FFT offsets in $[4, 16]$ sit on a zero-ISI plateau ($\le 10^{-4}\%$ EVM), while exceeding the CP ($D = 20$) yields an irreducible $27.5\%$ EVM floor. Bottom-right: Energy normalization prevents a $25\times$ broadband interference spike before `SIGNAL` from pulling the symbol detector off $d = 470$ (`-64` error with raw $|P_{\text{CP}}|$ vs. `0` with $M_{\text{CP}}$).
 
 ### 4.6 Task 6: Channel Estimation and Frequency-Domain Equalization (`src/ofdm/equalizer.py`)
 
@@ -305,9 +306,9 @@ Unlike the known deterministic LTF preamble, a single 16-sample CP correlates un
   - Zero-Forcing (`equalize_zf`) amplifies noise by $1 / |\widehat{H}[k]|^2$ on spectral nulls—especially when noisy LTF estimates dip near zero (`15 dB` ZF MSE `2.8058`)—so downstream soft demapping must weight ZF outputs by `csi_weights = |H_hat|^2` (or use MMSE).
   - Single-tap equalization and common-phase pilot tracking assume channel coherence time spans the packet and delay spread remains within the cyclic prefix ($N_{\text{CP}} = 16$ samples $= 0.8\ \mu\text{s}$).
 
-![Figure 9: Task 6 Verification — LTF Channel Estimation, ZF vs. MMSE Deep-Null MSE, and Pilot Phase Tracking](figures/fig8_channel_est_and_equalization.png)
+![Figure 8b: Task 6 Verification — LTF Channel Estimation, ZF vs. MMSE Deep-Null MSE, and Pilot Phase Tracking](figures/fig8_channel_est_and_equalization.png)
 
-*Figure 9 Explanation:* Top-left compares 1-symbol vs. 2-symbol averaged LTF $|H[k]|$ against the true 4-tap multipath response at $15\text{ dB}$ AWGN. Top-right shows exact $\sim 3\text{ dB}$ MSE improvement (`0.08515` $\rightarrow$ `0.04230` at $10\text{ dB}$) matching the theoretical $\sigma_W^2 / 2$ curve across $0\text{–}25\text{ dB}$. Bottom-left demonstrates MMSE avoiding ZF's spectral-null noise amplification on `h = [1, -0.95]` (`0.2318` vs. `1.2975` at $10\text{ dB}$; `0.1268` vs. `2.8058` at $15\text{ dB}$). Bottom-right illustrates 16-QAM constellation recovery before (`MSE = 0.2571`) and after (`MSE = 0.1628`) pilot phase tracking under $1200\text{ Hz}$ residual CFO and $20\text{ dB}$ AWGN.
+*Figure 8b Explanation:* Top-left compares 1-symbol vs. 2-symbol averaged LTF $|H[k]|$ against the true 4-tap multipath response at $15\text{ dB}$ AWGN. Top-right shows exact $\sim 3\text{ dB}$ MSE improvement (`0.08515` $\rightarrow$ `0.04230` at $10\text{ dB}$) matching the theoretical $\sigma_W^2 / 2$ curve across $0\text{–}25\text{ dB}$. Bottom-left demonstrates MMSE avoiding ZF's spectral-null noise amplification on `h = [1, -0.95]` (`0.2318` vs. `1.2975` at $10\text{ dB}$; `0.1268` vs. `2.8058` at $15\text{ dB}$). Bottom-right illustrates 16-QAM constellation recovery before (`MSE = 0.2571`) and after (`MSE = 0.1628`) pilot phase tracking under $1200\text{ Hz}$ residual CFO and $20\text{ dB}$ AWGN.
 
 ### 4.7 Task 7: Subcarrier Demapping and Viterbi Data Recovery (`src/ofdm/decoder.py`)
 
@@ -325,9 +326,9 @@ Unlike the known deterministic LTF preamble, a single 16-sample CP correlates un
 - **Observed Limitations:**
   - Feeding **unweighted** soft LLRs from a ZF equalizer into Viterbi degrades performance under deep spectral nulls (`BER = 0.0419` vs. `0.0000` at $20\text{ dB}$ for hard Viterbi) because $1/\widehat{H}[k]$ creates large spurious LLRs on faded subcarriers. Multiplying by `csi_weights = |H_hat[k]|^2` restores exact ML bit metrics ($|Y[k] - \widehat{H}[k] s|^2$) and eliminates the error floor, reaching `0` observed errors (`< 8.7e-5`) by $14\text{ dB}$ SNR (`fig9`).
 
-![Figure 10: Task 7 Verification — AWGN Hard vs. Soft Viterbi Coding Gain and Deep-Null CSI Subcarrier Weighting](figures/fig9_decoder_viterbi_verification.png)
+![Figure 9: Task 7 Verification — AWGN Hard vs. Soft Viterbi Coding Gain and Deep-Null CSI Subcarrier Weighting](figures/fig9_decoder_viterbi_verification.png)
 
-*Figure 10 Explanation:* Left (`11,520 bits/SNR` in AWGN): Soft-decision Viterbi delivers a consistent $\approx 2\text{ dB}$ coding gain over hard-decision Viterbi across BPSK $R=1/2$ (`6 Mbps`: `0.0218` vs. `0.1649` at $-2\text{ dB}$), QPSK $R=3/4$ (`18 Mbps`: `0.00226` vs. `0.1596` at $4\text{ dB}$), and 64-QAM $R=3/4$ (`54 Mbps`: `0.0398` vs. `0.2938` at $14\text{ dB}$). Right (`24 Mbps` 16-QAM $R=1/2$ on deep null `h = [1, -0.95]`): Unweighted ZF soft Viterbi suffers severe error-floor degradation from noise-amplified LLRs on the null bin (`0.0419` at $20\text{ dB}$), whereas `ZF + CSI Soft Viterbi (|H[k]|^2)` achieves $>4\text{ dB}$ gain over hard ZF/MMSE (`0.0256` at $10\text{ dB}$, `0` errors by $14\text{ dB}$ vs. $18\text{ dB}$ for hard Viterbi).
+*Figure 9 Explanation:* Left (`11,520 bits/SNR` in AWGN): Soft-decision Viterbi delivers a consistent $\approx 2\text{ dB}$ coding gain over hard-decision Viterbi across BPSK $R=1/2$ (`6 Mbps`: `0.0218` vs. `0.1649` at $-2\text{ dB}$), QPSK $R=3/4$ (`18 Mbps`: `0.00226` vs. `0.1596` at $4\text{ dB}$), and 64-QAM $R=3/4$ (`54 Mbps`: `0.0398` vs. `0.2938` at $14\text{ dB}$). Right (`24 Mbps` 16-QAM $R=1/2$ on deep null `h = [1, -0.95]`): Unweighted ZF soft Viterbi suffers severe error-floor degradation from noise-amplified LLRs on the null bin (`0.0419` at $20\text{ dB}$), whereas `ZF + CSI Soft Viterbi (|H[k]|^2)` achieves $>4\text{ dB}$ gain over hard ZF/MMSE (`0.0256` at $10\text{ dB}$, `0` errors by $14\text{ dB}$ vs. $18\text{ dB}$ for hard Viterbi).
 
 ---
 
@@ -335,8 +336,9 @@ Unlike the known deterministic LTF preamble, a single 16-sample CP correlates un
 
 All seven independently verified Phase I blocks are integrated into a single blind end-to-end complex baseband receiver in [`src/ofdm/receiver.py`](../src/ofdm/receiver.py) (`receive_packet()`, returning a structured `ReceiverResult` dataclass, plus `ber_upper_bound()` for zero-error confidence bounds). The receiver operates directly on a raw complex I/Q stream with **zero prior knowledge** of arrival delay $d_0$, carrier frequency offset, channel impulse response, data rate, PSDU length, or scrambler seed.
 
-### 5.1 Integrated 8-Stage Processing Chain (`src/ofdm/receiver.py`)
+### 5.1 Integrated 9-Stage Processing Chain (`src/ofdm/receiver.py`)
 
+0. **Stage 0 — Automatic Gain Control (Bonus, Section 8):** `run_agc()` regulates the input to $P_{\text{target}} = 0.0625$ ($-12\text{ dBFS}$) and freezes the gain on STF confirmation (`enable_agc=True` by default; can be disabled for the pure Section 3 chain).
 1. **Stage 1 — STF Packet Detection:** Runs `detect_packet(rx, window_len=32, threshold=0.4, min_plateau=16)` and aborts cleanly with `detected=False` on noise-only or truncated inputs.
 2. **Stage 2 — Coarse CFO Estimation & Compensation:** Reuses `stf_autocorrelation()` $P(d)$ with `offset=32, avg_len=32` inside `estimate_coarse_cfo()` and applies time-domain NCO derotation via `compensate_cfo()`.
 3. **Stage 3 — Bounded LTF Packet Timing Acquisition:** Searches `acquire_ltf_timing(rx_coarse)` over `[max(0, stf_start + 100), stf_start + 280)` using `dual_normalized` + `first_peak(0.4, lookback=16)` to locate exact $T_1$ and $T_2 = T_1 + 64$.
@@ -348,7 +350,7 @@ All seven independently verified Phase I blocks are integrated into a single bli
 
 ### 5.2 Required System-Level Tests (CIE 478 Section 5.1)
 
-All seven required system-level impairment tests (plus a 4-tap multipath extension in Test 6b and a `500–670 kHz` boundary stress sweep in Test 7) are automated in [`tests/test_receiver.py`](../tests/test_receiver.py) (`12/12` passed; **`65/65`** full repository suite) and plotted in Figure 11 using a `24 Mbps` (`16-QAM`, $R = 1/2$, `84`-byte PSDU) packet (`30` Monte Carlo trials per AWGN scenario):
+All seven required system-level impairment tests (plus a 4-tap multipath extension in Test 6b and a `500–670 kHz` boundary stress sweep in Test 7) are automated in [`tests/test_receiver.py`](../tests/test_receiver.py) (`12/12` passed; **`65/65`** full repository suite) and plotted in Figure 10 using a `24 Mbps` (`16-QAM`, $R = 1/2$, `84`-byte PSDU) packet (`30` Monte Carlo trials per AWGN scenario):
 
 | Test | Applied Channel & Impairments | Expected Behavior | Trials | Mean STF Offset (`stf - d0`) | Max LTF `T1` Err | Max CP Err | Coarse CFO RMS Err | Combined CFO RMS Err | Exact PSDU Match |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -363,15 +365,15 @@ All seven required system-level impairment tests (plus a 4-tap multipath extensi
 
 *Test 7 Boundary Stress Sweep (`500..670 kHz` @ `18 dB` AWGN, `30` packets/point):* Exact PSDU recovery stays at **`100.0%`** for all offsets from `500 kHz` through **`620 kHz`** (`99.2%` of the theoretical $+625\text{ kHz}$ ceiling), falls to **`56.7%`** right at **`625 kHz`** (where AWGN pushes roughly half of the coarse phase estimates past $+\pi$), and drops cleanly to **`0.0%`** for all offsets $\ge 635\text{ kHz}$ (`+660 kHz` aliases to `-590 kHz` in `test_phase2_sys7_cfo_near_unambiguous_boundary`).
 
-![Figure 11: Phase II Section 5.1 — Integrated Receiver Verification Across All 7 Required System-Level Scenarios](figures/fig10_phase2_system_tests.png)
+![Figure 10: Phase II Section 5.1 — Integrated Receiver Verification Across All 7 Required System-Level Scenarios](figures/fig10_phase2_system_tests.png)
 
-*Figure 11 Explanation:* Top-left shows Stage 1 STF intentionally triggering ~19–20 samples early on the rising edge of delayed packets (`T3, T5, T6a, T6b, T7`), while Stage 3 LTF timing and Stage 7 CP timing lock consistently to **`0`-sample error** on every single test and trial. Top-right shows Stage 4 Fine CFO reducing 30-trial RMS frequency error by `~2.5x–2.8x` on every noisy case (`3051 -> 1179 Hz` in T2; `2533 -> 986 Hz` in T6a; `1863 -> 661 Hz` in T7) while noiseless cases hit `< 1e-5 Hz`. Bottom-left contrasts the smeared raw uncompensated `16-QAM` RX constellation (`T6b`) against tight recovered clusters for both `T6b` (multipath + delay + `+240 kHz`) and `T7` (`+590 kHz`). Bottom-right maps the exact Test 7 hard wrap wall at `+625 kHz`.
+*Figure 10 Explanation:* Top-left shows Stage 1 STF intentionally triggering ~19–20 samples early on the rising edge of delayed packets (`T3, T5, T6a, T6b, T7`), while Stage 3 LTF timing and Stage 7 CP timing lock consistently to **`0`-sample error** on every single test and trial. Top-right shows Stage 4 Fine CFO reducing 30-trial RMS frequency error by `~2.5x–2.8x` on every noisy case (`3051 -> 1179 Hz` in T2; `2533 -> 986 Hz` in T6a; `1863 -> 661 Hz` in T7) while noiseless cases hit `< 1e-5 Hz`. Bottom-left contrasts the smeared raw uncompensated `16-QAM` RX constellation (`T6b`) against tight recovered clusters for both `T6b` (multipath + delay + `+240 kHz`) and `T7` (`+590 kHz`). Bottom-right maps the exact Test 7 hard wrap wall at `+625 kHz`.
 
 #### Experimentally Verified Phase II Limitations
 1. **Hard Coarse-CFO Wrap Ceiling ($\pm 625\text{ kHz}$):** Exceeding $\pm f_s / (2 \cdot 16) = \pm 625\text{ kHz}$ aliases the STF phase modulo $1,250\text{ kHz}$, yielding `0%` recovery above `635 kHz` (`fig10` Panel D). Under IEEE 802.11a's $\pm 20\text{ ppm}$ crystal tolerance ($\pm 232\text{ kHz}$ max combined TX+RX at $5.8\text{ GHz}$), this still leaves $> 390\text{ kHz}$ of margin.
 2. **Low-SNR Detection & `SIGNAL` Header Dropouts ($\text{SNR} \le 4\text{ dB}$):** At `0–2 dB`, STF detection drops (`18%–74%` in Section 5.3 below, consistent with `fig4b`), and uncorrectable `SIGNAL` errors fail parity/tail validation (`signal_valid = False`), aborting decoding cleanly before `DATA`.
 3. **Multipath Delay Spread ($D > 16$) & Weak-First-Tap NLOS:** Zero-ISI equalization requires channel echoes to stay within the 16-sample (`0.8 us`) CP (`D = 20 > 16` yields an irreducible `27.50%` EVM floor in `fig8_cp_symbol_timing`). Under severe `50 ns` Rayleigh NLOS, `first_peak(0.4)` locks exactly on `83.8%` of draws (`fig6`), and small timing slips can be absorbed via matched early `cp_offset < 16` shifting on LTF $\text{GI}_2$ and OFDM symbols (verified in `test_receiver_options_and_ber_upper_bound`).
-4. **Floating-Point Scope & Extreme Unscaled Inputs (Phase III / Bonus Boundary):** Phase II evaluates floating-point arithmetic without finite word-length quantization (Phase III / Milestone 6) or AGC (Post-Project Bonus §10); very weak signals near `1e-9` amplitude fall below the correlator `energy_eps = 1e-12` zero-guard (`test_sync.py`).
+4. **Floating-Point Scope & Extreme Unscaled Inputs:** This section evaluates the floating-point receiver; finite word-length effects are evaluated in Section 6 and the AGC in Section 8. Without AGC, very weak signals near `1e-9` amplitude fall below the correlator `energy_eps = 1e-12` zero-guard (`test_sync.py`).
 
 ### 5.3 BER Versus SNR Evaluation (CIE 478 Section 5.2)
 
@@ -438,9 +440,9 @@ All seven required system-level impairment tests (plus a 4-tap multipath extensi
 | | `18.0` | `80,000` | `0` | **`< 3.74e-5` (95% UCB)** | `100.0% / 100.0%` |
 | | `22.0` | `80,000` | `0` | **`< 3.74e-5` (95% UCB)** | `100.0% / 100.0%` |
 
-![Figure 12: Phase II Section 5.2 — Full Integrated Receiver BER vs. SNR Across Rates and Channel Models](figures/fig11_phase2_ber_vs_snr.png)
+![Figure 11: Phase II Section 5.2 — Full Integrated Receiver BER vs. SNR Across Rates and Channel Models](figures/fig11_phase2_ber_vs_snr.png)
 
-*Figure 12 Discussion:*
+*Figure 11 Discussion:*
 1. **Expected Rate Separation & Waterfall Slopes (Left):** Across combined timing (`d0 = 180`) and CFO (`+240 kHz`) impairments, `6 Mbps` (BPSK $R=1/2$), `12 Mbps` (QPSK $R=1/2$), `24 Mbps` (16-QAM $R=1/2$), and `54 Mbps` (64-QAM $R=3/4$) reach `BER < 10^-3` near `3.5 dB`, `5.5 dB`, `10.1 dB`, and `18.1 dB` respectively, transitioning cleanly into `0` observed bit errors (`< 5.99e-5` at 95% confidence) at `4`, `8`, `12`, and `20 dB`.
 2. **Low-SNR Front-End Bottleneck (`0–2 dB`):** At `6 Mbps`, the `0–2 dB` region is dominated by STF packet detection (`18% -> 74%`) and `SIGNAL` validation (`12% -> 72%`), matching our Task 1 sweep (`fig4b`); once `SNR >= 4 dB`, synchronization and header recovery reach `100.0%`.
 3. **Negligible Synchronization Implementation Loss (`< 0.3 dB`):** Comparing `24 Mbps` Full Blind RX directly against the genie-aided `24 Mbps` Ideal-Sync reference confirms that blind STF detection, coarse+fine CFO cancellation, LTF timing, and 4-pilot tracking add less than `0.3 dB` SNR loss across the entire waterfall (`1.18e-3` vs. `5.40e-4` at `10 dB`, both reaching `0` errors by `12 dB`).
@@ -521,7 +523,7 @@ The selected hardware operating point uses **`W = 10` bits** across all standard
 
 ## 7. Engineering Decision Matrix
 
-*(Populated continuously as design decisions are evaluated across Phases I–III. Remaining rows for Phase II integration and Phase III fixed-point `Qm.n` formats will be added as each module is verified.)*
+*The matrix below records every major design decision across Phases I–III and the Bonus AGC. For each decision it lists the alternatives considered, the evaluation criteria with their relative importance (High / Medium / Low), the selected option, and the quantitative evidence (unit tests and figures) supporting the choice.*
 
 | Design Decision / Subsystem | Alternatives Considered | Key Criteria (Relative Importance) | Selected Option | Quantitative Trade-Off & Justification |
 |---|---|---|---|---|
@@ -574,6 +576,33 @@ To satisfy CIE 478 Section 10 (+2 bonus marks), a causal Automatic Gain Control 
   2. **Multi-Step Log vs. Linear Loop (`-25 -> +20 -> -15 dB`):** The log loop tracks all 45 dB upward and 35 dB downward steps smoothly (`< 25` samples), whereas the linear loop stalls at `-40 dB` and slams to `min_gain = 1e-3` on `+30 dB` (`fig12` Panel B).
   3. **160 dB Integrated Rescue & Non-Disruption (`54 Mbps` 64-QAM, 4-tap multipath, `+240 kHz` CFO, `22 dB` AWGN):** Achieves `100%` PSDU recovery from `-100 dB` to `+40 dB`, rescues **`80%`** of packets at **`-120 dB`** where `enable_agc=False` drops to **`0%`** below `energy_eps = 1e-12` (`fig12` Panel D), and yields `0` false alarms across `200` noise-only frames.
 
-![Figure 12 (Bonus): AGC Scale-Invariant Regulation, Log vs. Linear Step Response, mu Trade-Off, and 160 dB Receiver Integration](figures/fig12_agc_verification.png)
+![Figure 12: (Bonus) AGC Scale-Invariant Regulation, Log vs. Linear Step Response, mu Trade-Off, and 160 dB Receiver Integration](figures/fig12_agc_verification.png)
 
 *Figure 12 Explanation:* Top-left shows identical `< 20`-sample settling across 100 dB of input scaling (`±0.046 dB` LTF error). Top-right contrasts smooth log-domain step tracking against linear-loop collapse/stalling. Bottom-left plots the $\mu$ convergence-vs-ripple trade-off justifying $\mu = 0.25$ paired with STF-confirmation gain freezing. Bottom-right proves non-disruption across `-100..+40 dB` and rescue of `-120 dB` packets below `energy_eps`.
+
+---
+
+## 9. Conclusions
+
+1. **Complete, independently verified receiver:** All nine processing stages required by CIE 478 Section 3 were implemented as separate modules, each verified against known ground truth (IEEE 802.11a Annex G tables, known delays, known CFOs, known channels) before integration. The full suite of **83 automated tests passes**.
+2. **System-level robustness:** The integrated blind receiver achieves sample-exact `T1`/CP timing and **100% exact PSDU recovery** in all seven Section 5.1 scenarios, holds 100% recovery up to `+620 kHz` CFO (99.2% of the theoretical `±625 kHz` limit), and the synchronization front-end costs `< 0.3 dB` relative to a genie-aided ideal-sync reference.
+3. **Statistically honest BER reporting:** BER curves use `50,000–80,000` bits per SNR point, count dropped/invalid packets as 50% bit errors, and replace every zero-error point with an exact one-sided 95% binomial upper confidence bound.
+4. **Fixed-point design:** A `W = 10` datapath (`Q2.8` samples, `Q10.8` 18-bit accumulators, `Q3.7` metric/phase, `Q4.6` equalizer, `Q8.2` LLRs, `20-bit FCW + 10-bit LUT` NCO, round-to-nearest with saturation) matches floating-point performance within `< 0.05 dB` (12 Mbit/s) and `~0.1 dB` (54 Mbit/s 64-QAM) with zero overflows, while using 37.5% narrower buses than a 16-bit design.
+5. **Bonus AGC:** A causal log-domain AGC regulates power within `±0.05 dB` across a 100 dB input range in fewer than 25 samples, does not disrupt synchronization, and rescues packets that are otherwise undetectable.
+6. **Main limitations:** the hard `±625 kHz` coarse-CFO ambiguity, detection loss below about 3 dB SNR, channels whose delay spread exceeds the 16-sample CP, and reduced first-path timing accuracy on NLOS channels whose first tap is very weak.
+
+---
+
+## Appendix A: Source Code, Tests, and Reproduction
+
+| Deliverable (CIE 478 Section 8) | Location in Submission |
+|---|---|
+| Floating-point receiver source code | `src/ofdm/` — `constants.py`, `preamble.py`, `channel.py`, `coding.py`, `tx.py`, `sync.py`, `equalizer.py`, `decoder.py`, `receiver.py` |
+| Independent algorithm tests (Phase I) | `tests/test_preamble.py`, `test_channel.py`, `test_coding.py`, `test_tx.py`, `test_sync.py`, `test_equalizer.py`, `test_decoder.py`, `test_decision_sweeps.py` |
+| Integrated receiver tests (Phase II) | `tests/test_receiver.py` (7 system-level scenarios, boundary sweep, BER confidence bound) |
+| Fixed-point implementation (Phase III) | `src/ofdm/fixed_point.py` and `tests/test_fixed_point.py` |
+| Bonus AGC | `src/ofdm/agc.py` and `tests/test_agc.py` |
+| Engineering decision matrix | Section 7 of this report |
+| Figures and their generator | `docs/figures/` (Figures 1–15) and `scripts/generate_figures.py` |
+
+**Reproduction (Python 3.12):** `pip install -r requirements.txt`, then `pytest -v` runs all 83 tests (about 7 s), and `python scripts/generate_figures.py` regenerates every figure (`--only fig15` regenerates a single figure).

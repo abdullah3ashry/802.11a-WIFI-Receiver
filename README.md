@@ -113,7 +113,9 @@ flowchart LR
 │   └── generate_figures.py   # Renders report verification plots into docs/figures/ (supports --only filter)
 ├── docs/
 │   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig15)
-│   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
+│   ├── CIE478_Project_Report.pdf  # Final exported IEEE 802.11a technical report (PDF)
+│   ├── CIE478_Project_Report.docx # Final exported IEEE 802.11a technical report (Word)
+│   ├── project_report.md     # Source Markdown technical report (Sections 1–9 + Appendix A)
 │   ├── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
 │   └── task3_ltf_timing_notes.md  # Study notes, equation sources & quantitative evidence for Task 3
 ├── PROGRESS.md               # Granular session state, checklist, and next implementation steps
@@ -123,7 +125,7 @@ flowchart LR
 └── requirements.txt          # numpy, scipy, matplotlib, pytest
 ```
 
-- **[docs/project_report.md](docs/project_report.md)** — Formal technical documentation (equations, module interfaces, verification tables, and analysis).
+- **[docs/CIE478_Project_Report.pdf](docs/CIE478_Project_Report.pdf)** / **[.docx](docs/CIE478_Project_Report.docx)** — Formatted final submission report (generated from [docs/project_report.md](docs/project_report.md) via `scripts/build_report.py` & `scripts/export_report.ps1`).
 - **[docs/learning_guide.md](docs/learning_guide.md)** — Detailed conceptual and mathematical intuition behind every algorithm and design choice.
 - **[PROGRESS.md](PROGRESS.md)** — Live development tracker and milestone breakdown.
 

@@ -100,7 +100,8 @@
 | `scripts/generate_figures.py` | Done | Generates PNG figures into `docs/figures/` for `docs/project_report.md` (supports `--only`) |
 | `docs/figures/` | Done | Rendered verification figures (`fig1`–`fig15`) |
 | `docs/learning_guide.md` | Active | Student-facing deep-dive explanations (complete through Chapters 6–8: Bonus AGC, Decision Sweeps, & Phase III Fixed-Point) |
-| `docs/project_report.md` | Active | Submission-ready technical report (Sections 1–8, embedded Figs. 1–15, complete Engineering Decision Matrix) |
+| `docs/CIE478_Project_Report.pdf` & `.docx` | Done | Exported submission-ready Word & PDF reports (cover page, TOC, Eqs, Figs. 1–15, EDM) |
+| `docs/project_report.md` | Done | Submission-ready Markdown technical report (Sections 1–9, Appendix A, Figs. 1–15, complete EDM) |
 | `docs/task3_ltf_timing_notes.md` | Done | Complete Task 3 study notes, academic/standard equation sources, and quantitative evidence tables |
 
 ---
