@@ -74,7 +74,7 @@ flowchart LR
 | **M2 — Sync Front-End** | STF packet detection, Coarse CFO ($\pm 625\text{ kHz}$), optional AGC | False-alarm / missed-detection tests, CFO wrap-around & AWGN accuracy | **Complete** (`9/9` sync tests; `29/29` suite passing; optional AGC deferred until post-project) |
 | **M3 — Fine Sync & Timing** | LTF cross-correlation timing, Fine CFO ($\pm 156.25\text{ kHz}$), CP symbol timing | Sample-accurate boundary detection, Fine CFO accuracy & multipath FFT window analysis | **Complete** (`23/23` sync tests; `43/43` pre-M4 suite) |
 | **M4 — Channel Est. & Decoding** | LTF $\widehat{H}[k]$, ZF/MMSE equalization, pilot tracking, Viterbi & descrambler | Multipath constellation recovery & error-free bit decoding across all 8 rates | **Complete** (`10/10` M4 tests; **`53/53` full suite passing**) |
-| **M5 — System Integration (Phase II)** | End-to-end 9-stage chain & 7 system-level impairment tests | BER vs. SNR curves + 95% confidence upper bounds | Planned |
+| **M5 — System Integration (Phase II)** | End-to-end 8-stage chain (`receiver.py`), 7 system-level impairment tests & BER vs. SNR | 100% PSDU lock across Tests 1–7, `< 0.3 dB` sync loss, BER vs. SNR + 95% UCB (`fig10`, `fig11`) | **Complete** (`12/12` receiver tests; **`65/65` full suite passing**) |
 | **M6 — Fixed-Point (`Qm.n`) (Phase III)** | Quantized datapath, correlators, phase est., and NCO | Fixed- vs. floating-point BER & resource/precision trade-offs | Planned |
 | **M7 — Decision Matrix & Final Report** | Weighted Engineering Decision Matrix & final report polish | Formal CIE 478 report submission | Planned |
 
@@ -92,7 +92,8 @@ flowchart LR
 │   ├── tx.py                 # Constellation mapper, pilot insertion, IFFT/CP & full PPDU packet generator
 │   ├── sync.py               # STF detection, coarse/fine CFO, LTF timing & CP symbol timing (Tasks 1-5)
 │   ├── equalizer.py          # CP/FFT, LTF channel & noise est., ZF/MMSE equalizers & pilot tracking (Task 6)
-│   └── decoder.py            # Soft/hard demapping, deinterleaver, depuncturing, K=7 Viterbi & descrambler (Task 7)
+│   ├── decoder.py            # Soft/hard demapping, deinterleaver, depuncturing, K=7 Viterbi & descrambler (Task 7)
+│   └── receiver.py           # Phase II integrated 8-stage blind receiver (receive_packet, ber_upper_bound)
 ├── tests/
 │   ├── test_preamble.py      # Unit tests verified against IEEE 802.11a-1999 Annex G (Tables G.3 & G.6)
 │   ├── test_channel.py       # Unit tests for timing, gain, CFO (+ phase), multipath, AWGN, validation & Rayleigh PDP
@@ -100,11 +101,12 @@ flowchart LR
 │   ├── test_tx.py            # Unit tests vs. Tables 81-85 & Annex G Tables G.10-G.12, G.22-G.24 (all 8 rates)
 │   ├── test_sync.py          # Unit tests for STF detection, L/gamma/K sweeps, coarse/fine CFO, LTF & CP timing (23/23)
 │   ├── test_equalizer.py     # Unit tests for CP/FFT, LTF channel est., ZF vs. MMSE & pilot phase tracking (5/5)
-│   └── test_decoder.py       # Unit tests for demapper, deinterleaver, Viterbi, SIGNAL parser & PSDU recovery (5/5)
+│   ├── test_decoder.py       # Unit tests for demapper, deinterleaver, Viterbi, SIGNAL parser & PSDU recovery (5/5)
+│   └── test_receiver.py      # Phase II integrated receiver tests: 7 system tests, boundary sweep & BER UCB (12/12)
 ├── scripts/
 │   └── generate_figures.py   # Renders report verification plots into docs/figures/
 ├── docs/
-│   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig9)
+│   ├── figures/              # Rendered verification & parameter-sweep figures (fig1-fig11)
 │   ├── project_report.md     # Formal academic/engineering report (updated continuously per module)
 │   ├── learning_guide.md     # Deep-dive plain-language + mathematical walkthrough of every block
 │   └── task3_ltf_timing_notes.md  # Study notes, equation sources & quantitative evidence for Task 3

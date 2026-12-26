@@ -313,7 +313,118 @@ Unlike the known deterministic LTF preamble, a single 16-sample CP correlates un
 
 ## 5. Phase II: Receiver Integration and System-Level Evaluation
 
-*(To be populated with the 7 required system-level impairment test tables and BER vs. SNR curves including 95% statistical upper confidence bounds at zero-error SNR points.)*
+All seven independently verified Phase I blocks are integrated into a single blind end-to-end complex baseband receiver in [`src/ofdm/receiver.py`](../src/ofdm/receiver.py) (`receive_packet()`, returning a structured `ReceiverResult` dataclass, plus `ber_upper_bound()` for zero-error confidence bounds). The receiver operates directly on a raw complex I/Q stream with **zero prior knowledge** of arrival delay $d_0$, carrier frequency offset, channel impulse response, data rate, PSDU length, or scrambler seed.
+
+### 5.1 Integrated 8-Stage Processing Chain (`src/ofdm/receiver.py`)
+
+1. **Stage 1 — STF Packet Detection:** Runs `detect_packet(rx, window_len=32, threshold=0.4, min_plateau=16)` and aborts cleanly with `detected=False` on noise-only or truncated inputs.
+2. **Stage 2 — Coarse CFO Estimation & Compensation:** Reuses `stf_autocorrelation()` $P(d)$ with `offset=32, avg_len=32` inside `estimate_coarse_cfo()` and applies time-domain NCO derotation via `compensate_cfo()`.
+3. **Stage 3 — Bounded LTF Packet Timing Acquisition:** Searches `acquire_ltf_timing(rx_coarse)` over `[max(0, stf_start + 100), stf_start + 280)` using `dual_normalized` + `first_peak(0.4, lookback=16)` to locate exact $T_1$ and $T_2 = T_1 + 64$.
+4. **Stage 4 — Fine CFO Estimation & Compensation:** Runs `estimate_fine_cfo(rx_coarse, t1_idx)` across $T_1/T_2$ (excluding $\text{GI}_2$ for multipath isolation), records `total_cfo_hz = coarse + fine`, and applies a second NCO derotation.
+5. **Stage 5 — LTF Channel & Noise Estimation:** Slices `T1` and `T2` shifted by `early_shift = N_CP - cp_offset` inside $\text{GI}_2$ (so any early FFT window backoff cancels identically in equalization) and computes $\widehat{H}[k]$ and $\widehat{\sigma}_n^2$ via `estimate_channel_ltf()`.
+6. **Stage 6 — `SIGNAL` Decoding & Validation:** Starts at `sig_start = t1_idx + 128`, runs `remove_cp_and_fft`, ZF/MMSE equalization, MRC-weighted 4-pilot CPE tracking (`symbol_index = 0`), CSI-weighted soft BPSK demapping, deinterleaving, `terminated=True` Viterbi decoding, and `parse_signal_bits()`. Any parity/tail/rate/length failure aborts cleanly (`signal_valid = False`).
+7. **Stage 7 — CP Symbol-Timing Consistency Check:** Runs `estimate_cp_symbol_timing()` post-$T_2$ (`[max(t2_idx, sig_start - 32), sig_start + 32)`) across up to `6` OFDM symbols to independently verify symbol-grid alignment (`cp_sym_start_idx`).
+8. **Stage 8 — `DATA` Decoding & Blind PSDU Recovery:** Loops over `n_data_syms` symbols with MRC pilot tracking (`symbol_index = 1..n_data_syms`), CSI-weighted (`|H_d|^2`) soft demapping, deinterleaving, `terminated=False` Viterbi decoding, and blind 7-step backward-LFSR `recover_psdu()`.
+
+### 5.2 Required System-Level Tests (CIE 478 Section 5.1)
+
+All seven required system-level impairment tests (plus a 4-tap multipath extension in Test 6b and a `500–670 kHz` boundary stress sweep in Test 7) are automated in [`tests/test_receiver.py`](../tests/test_receiver.py) (`12/12` passed; **`65/65`** full repository suite) and plotted in Figure 11 using a `24 Mbps` (`16-QAM`, $R = 1/2$, `84`-byte PSDU) packet (`30` Monte Carlo trials per AWGN scenario):
+
+| Test | Applied Channel & Impairments | Expected Behavior | Trials | Mean STF Offset (`stf - d0`) | Max LTF `T1` Err | Max CP Err | Coarse CFO RMS Err | Combined CFO RMS Err | Exact PSDU Match |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **T1 — Ideal** | `d0 = 0`, `CFO = 0 Hz`, noiseless, flat | Exact sync & lossless PSDU | 1 | `0.0` samp | `0` samp | `0` samp | `0.00 Hz` | `0.00 Hz` | **100.0%** |
+| **T2 — AWGN Only** | `d0 = 0`, `CFO = 0 Hz`, `SNR = 15 dB` | Stable timing, fine CFO cuts jitter | 30 | `0.0` samp | `0` samp | `0` samp | `3051.44 Hz` | `1178.99 Hz` | **100.0%** |
+| **T3 — Timing Only** | `d0 = 250`, `CFO = 0 Hz`, noiseless | Idle rejected, exact `T1 = d0+192` | 1 | `-20.0` samp | `0` samp | `0` samp | `0.00 Hz` | `0.00 Hz` | **100.0%** |
+| **T4 — CFO Only** | `d0 = 0`, `CFO = +250 kHz`, `phi0 = 0.5 rad` | Exact coarse+fine lock & PSDU | 1 | `0.0` samp | `0` samp | `0` samp | `0.00 Hz` | `0.00 Hz` | **100.0%** |
+| **T5 — Timing + CFO** | `d0 = 195`, `CFO = -280 kHz`, `phi0 = 0.5 rad` | Joint timing & negative CFO lock | 1 | `-20.0` samp | `0` samp | `0` samp | `0.00 Hz` | `0.00 Hz` | **100.0%** |
+| **T6a — AWGN+T+CFO** | `d0 = 220`, `CFO = +240 kHz`, `SNR = 15 dB` | Full noisy blind recovery | 30 | `-18.8` samp | `0` samp | `0` samp | `2533.48 Hz` | `986.28 Hz` | **100.0%** |
+| **T6b — + 4-Tap MP** | `d0 = 220`, `CFO = +240 kHz`, 4-tap FIR, `18 dB` | Full multipath + sync recovery | 30 | `-18.9` samp | `0` samp | `0` samp | `1992.70 Hz` | `806.16 Hz` | **100.0%** |
+| **T7 — Near Boundary** | `d0 = 180`, `CFO = +590 kHz`, `SNR = 18 dB` | Lock inside $\pm 625\text{ kHz}$; fail beyond | 30 | `-19.6` samp | `0` samp | `0` samp | `1862.75 Hz` | `661.28 Hz` | **100.0%** |
+
+*Test 7 Boundary Stress Sweep (`500..670 kHz` @ `18 dB` AWGN, `30` packets/point):* Exact PSDU recovery stays at **`100.0%`** for all offsets from `500 kHz` through **`620 kHz`** (`99.2%` of the theoretical $+625\text{ kHz}$ ceiling), falls to **`56.7%`** right at **`625 kHz`** (where AWGN pushes roughly half of the coarse phase estimates past $+\pi$), and drops cleanly to **`0.0%`** for all offsets $\ge 635\text{ kHz}$ (`+660 kHz` aliases to `-590 kHz` in `test_phase2_sys7_cfo_near_unambiguous_boundary`).
+
+![Figure 11: Phase II Section 5.1 — Integrated Receiver Verification Across All 7 Required System-Level Scenarios](figures/fig10_phase2_system_tests.png)
+
+*Figure 11 Explanation:* Top-left shows Stage 1 STF intentionally triggering ~19–20 samples early on the rising edge of delayed packets (`T3, T5, T6a, T6b, T7`), while Stage 3 LTF timing and Stage 7 CP timing lock consistently to **`0`-sample error** on every single test and trial. Top-right shows Stage 4 Fine CFO reducing 30-trial RMS frequency error by `~2.5x–2.8x` on every noisy case (`3051 -> 1179 Hz` in T2; `2533 -> 986 Hz` in T6a; `1863 -> 661 Hz` in T7) while noiseless cases hit `< 1e-5 Hz`. Bottom-left contrasts the smeared raw uncompensated `16-QAM` RX constellation (`T6b`) against tight recovered clusters for both `T6b` (multipath + delay + `+240 kHz`) and `T7` (`+590 kHz`). Bottom-right maps the exact Test 7 hard wrap wall at `+625 kHz`.
+
+#### Experimentally Verified Phase II Limitations
+1. **Hard Coarse-CFO Wrap Ceiling ($\pm 625\text{ kHz}$):** Exceeding $\pm f_s / (2 \cdot 16) = \pm 625\text{ kHz}$ aliases the STF phase modulo $1,250\text{ kHz}$, yielding `0%` recovery above `635 kHz` (`fig10` Panel D). Under IEEE 802.11a's $\pm 20\text{ ppm}$ crystal tolerance ($\pm 232\text{ kHz}$ max combined TX+RX at $5.8\text{ GHz}$), this still leaves $> 390\text{ kHz}$ of margin.
+2. **Low-SNR Detection & `SIGNAL` Header Dropouts ($\text{SNR} \le 4\text{ dB}$):** At `0–2 dB`, STF detection drops (`18%–74%` in Section 5.3 below, consistent with `fig4b`), and uncorrectable `SIGNAL` errors fail parity/tail validation (`signal_valid = False`), aborting decoding cleanly before `DATA`.
+3. **Multipath Delay Spread ($D > 16$) & Weak-First-Tap NLOS:** Zero-ISI equalization requires channel echoes to stay within the 16-sample (`0.8 us`) CP (`D = 20 > 16` yields an irreducible `27.50%` EVM floor in `fig8_cp_symbol_timing`). Under severe `50 ns` Rayleigh NLOS, `first_peak(0.4)` locks exactly on `83.8%` of draws (`fig6`), and small timing slips can be absorbed via matched early `cp_offset < 16` shifting on LTF $\text{GI}_2$ and OFDM symbols (verified in `test_receiver_options_and_ber_upper_bound`).
+4. **Floating-Point Scope & Extreme Unscaled Inputs (Phase III / Bonus Boundary):** Phase II evaluates floating-point arithmetic without finite word-length quantization (Phase III / Milestone 6) or AGC (Post-Project Bonus §10); very weak signals near `1e-9` amplitude fall below the correlator `energy_eps = 1e-12` zero-guard (`test_sync.py`).
+
+### 5.3 BER Versus SNR Evaluation (CIE 478 Section 5.2)
+
+#### Simulation Conditions & Statistical Confidence Bound Methodology
+- **Packet & Impairment Setup:** Each Monte Carlo packet transmits `125` random PSDU bytes (`1,000` bits/packet) with a fresh random valid scrambler seed (`1..127`), arrival delay `d0 = 180` samples (`100` trailing zeros), `CFO = +240 kHz`, uniform random carrier phase $\phi_0 \sim \mathcal{U}[0, 2\pi)$, and AWGN scaled to active-packet time-domain `SNR_TD`.
+- **Sample Size:** `50` packets (`50,000` payload bits) per SNR point for AWGN and 4-tap fixed multipath curves; `80` packets (`80,000` payload bits, independent Rayleigh channel draw per packet via `generate_rayleigh_taps(5, rms_delay_ns=50.0, normalize_energy=False)`) per SNR point for the 5-tap Rayleigh NLOS curve.
+- **Honest End-to-End Error Accounting:** Whenever STF fails to detect a packet or `SIGNAL` fails validation (`signal_valid = False` or wrong length), the missed packet is counted as `50%` random bit errors (`500` errors) rather than discarded, alongside explicit reporting of detection (`Det%`) and valid-header (`Hdr%`) rates.
+- **Zero-Error 95% Statistical Upper Confidence Bound:** Whenever `0` bit errors are observed out of $N$ tested bits, BER is **never** reported as `0`; instead `ber_upper_bound(N, 0.95)` computes the exact one-sided binomial bound:
+  $$P(0\text{ errors} \mid \text{BER} = p) = (1 - p)^N \le 1 - 0.95 \implies p_{\text{upper},95\%} = 1 - 0.05^{1/N} \approx \frac{3}{N}$$
+  giving **$p_{\text{upper},95\%} = 5.99 \times 10^{-5}$** for $N = 50{,}000$ bits and **$3.74 \times 10^{-5}$** for $N = 80{,}000$ bits.
+
+#### Table 5.3a — Multi-Rate Full Blind Receiver BER vs. SNR (AWGN + `d0 = 180` + `CFO = +240 kHz`, `50,000` bits/SNR)
+
+| Rate & Mode | SNR (dB) | Transmitted Bits | Observed Bit Errors | Effective BER (or 95% UCB) | Det / Hdr OK |
+|---|---:|---:|---:|---:|---:|
+| **6 Mbps** (BPSK $R=1/2$) | `0.0` | `50,000` | `22,567` | `4.513e-1` | `18.0% / 12.0%` |
+| | `1.0` | `50,000` | `17,217` | `3.443e-1` | `34.0% / 32.0%` |
+| | `2.0` | `50,000` | `7,106` | `1.421e-1` | `74.0% / 72.0%` |
+| | `3.0` | `50,000` | `510` | `1.020e-2` | `98.0% / 98.0%` |
+| | `4.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+| | `6.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+| **12 Mbps** (QPSK $R=1/2$) | `2.0` | `50,000` | `13,123` | `2.625e-1` | `80.0% / 80.0%` |
+| | `3.0` | `50,000` | `4,916` | `9.832e-2` | `96.0% / 96.0%` |
+| | `4.0` | `50,000` | `1,052` | `2.104e-2` | `100.0% / 100.0%` |
+| | `5.0` | `50,000` | `163` | `3.260e-3` | `100.0% / 100.0%` |
+| | `6.0` | `50,000` | `9` | `1.800e-4` | `100.0% / 100.0%` |
+| | `8.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+| | `10.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+| **24 Mbps** (16-QAM $R=1/2$) | `6.0` | `50,000` | `13,575` | `2.715e-1` *(Ideal: `2.828e-1`)* | `100.0% / 100.0%` |
+| | `7.0` | `50,000` | `6,710` | `1.342e-1` *(Ideal: `1.186e-1`)* | `100.0% / 100.0%` |
+| | `8.0` | `50,000` | `1,656` | `3.312e-2` *(Ideal: `4.838e-2`)* | `100.0% / 100.0%` |
+| | `9.0` | `50,000` | `808` | `1.616e-2` *(Ideal: `1.050e-2`)* | `100.0% / 100.0%` |
+| | `10.0` | `50,000` | `59` | `1.180e-3` *(Ideal: `5.400e-4`)* | `100.0% / 100.0%` |
+| | `12.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** *(Ideal: `0`)* | `100.0% / 100.0%` |
+| | `14.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** *(Ideal: `0`)* | `100.0% / 100.0%` |
+| **54 Mbps** (64-QAM $R=3/4$) | `12.0` | `50,000` | `23,653` | `4.731e-1` | `100.0% / 100.0%` |
+| | `13.0` | `50,000` | `21,595` | `4.319e-1` | `100.0% / 100.0%` |
+| | `14.0` | `50,000` | `17,712` | `3.542e-1` | `100.0% / 100.0%` |
+| | `15.0` | `50,000` | `10,402` | `2.080e-1` | `100.0% / 100.0%` |
+| | `16.0` | `50,000` | `4,460` | `8.920e-2` | `100.0% / 100.0%` |
+| | `17.0` | `50,000` | `1,129` | `2.258e-2` | `100.0% / 100.0%` |
+| | `18.0` | `50,000` | `66` | `1.320e-3` | `100.0% / 100.0%` |
+| | `20.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+
+#### Table 5.3b — Channel Model Comparison at `12 Mbps` QPSK $R=1/2$ (`d0 = 180`, `CFO = +240 kHz`)
+
+| Channel Model | SNR (dB) | Transmitted Bits | Observed Bit Errors | Effective BER (or 95% UCB) | Det / Hdr OK |
+|---|---:|---:|---:|---:|---:|
+| **4-Tap Fixed Multipath** | `2.0` | `50,000` | `17,030` | `3.406e-1` | `82.0% / 80.0%` |
+| `[0.82, 0.42e^-0.8j, 0.28e^1.2j, 0.14]` | `4.0` | `50,000` | `3,168` | `6.336e-2` | `100.0% / 100.0%` |
+| | `5.0` | `50,000` | `1,092` | `2.184e-2` | `100.0% / 100.0%` |
+| | `6.0` | `50,000` | `134` | `2.680e-3` | `100.0% / 100.0%` |
+| | `7.0` | `50,000` | `19` | `3.800e-4` | `100.0% / 100.0%` |
+| | `8.0` | `50,000` | `3` | `6.000e-5` | `100.0% / 100.0%` |
+| | `10.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+| | `12.0` | `50,000` | `0` | **`< 5.99e-5` (95% UCB)** | `100.0% / 100.0%` |
+| **5-Tap Rayleigh 50 ns NLOS** | `4.0` | `80,000` | `17,863` | `2.233e-1` | `80.0% / 77.5%` |
+| `(80 fresh draws/SNR)` | `6.0` | `80,000` | `15,120` | `1.890e-1` | `83.8% / 82.5%` |
+| | `8.0` | `80,000` | `3,749` | `4.686e-2` | `97.5% / 97.5%` |
+| | `10.0` | `80,000` | `1,515` | `1.894e-2` | `98.8% / 98.8%` |
+| | `12.0` | `80,000` | `610` | `7.625e-3` | `100.0% / 100.0%` |
+| | `14.0` | `80,000` | `117` | `1.463e-3` | `100.0% / 100.0%` |
+| | `16.0` | `80,000` | `0` | **`< 3.74e-5` (95% UCB)** | `100.0% / 100.0%` |
+| | `18.0` | `80,000` | `0` | **`< 3.74e-5` (95% UCB)** | `100.0% / 100.0%` |
+| | `22.0` | `80,000` | `0` | **`< 3.74e-5` (95% UCB)** | `100.0% / 100.0%` |
+
+![Figure 12: Phase II Section 5.2 — Full Integrated Receiver BER vs. SNR Across Rates and Channel Models](figures/fig11_phase2_ber_vs_snr.png)
+
+*Figure 12 Discussion:*
+1. **Expected Rate Separation & Waterfall Slopes (Left):** Across combined timing (`d0 = 180`) and CFO (`+240 kHz`) impairments, `6 Mbps` (BPSK $R=1/2$), `12 Mbps` (QPSK $R=1/2$), `24 Mbps` (16-QAM $R=1/2$), and `54 Mbps` (64-QAM $R=3/4$) reach `BER < 10^-3` near `3.5 dB`, `5.5 dB`, `10.1 dB`, and `18.1 dB` respectively, transitioning cleanly into `0` observed bit errors (`< 5.99e-5` at 95% confidence) at `4`, `8`, `12`, and `20 dB`.
+2. **Low-SNR Front-End Bottleneck (`0–2 dB`):** At `6 Mbps`, the `0–2 dB` region is dominated by STF packet detection (`18% -> 74%`) and `SIGNAL` validation (`12% -> 72%`), matching our Task 1 sweep (`fig4b`); once `SNR >= 4 dB`, synchronization and header recovery reach `100.0%`.
+3. **Negligible Synchronization Implementation Loss (`< 0.3 dB`):** Comparing `24 Mbps` Full Blind RX directly against the genie-aided `24 Mbps` Ideal-Sync reference confirms that blind STF detection, coarse+fine CFO cancellation, LTF timing, and 4-pilot tracking add less than `0.3 dB` SNR loss across the entire waterfall (`1.18e-3` vs. `5.40e-4` at `10 dB`, both reaching `0` errors by `12 dB`).
+4. **Multipath Frequency-Selectivity & Rayleigh Fading (Right):** At `12 Mbps`, the fixed 4-tap multipath channel adds `~1.5 dB` SNR penalty relative to flat AWGN (reaching `0` errors by `10 dB` vs. `8 dB`), while the random 5-tap `50 ns` Rayleigh NLOS channel exhibits the expected shallower fading slope (`~8 dB` penalty at `BER = 10^-3`) because individual deep-fade realizations drop instantaneous SNR — yet `ZF + |H|^2` CSI soft Viterbi exploits subcarrier frequency diversity across the 48 interleaved tones and reaches `0 / 80,000` errors (`< 3.74e-5` at 95% confidence) by `16 dB`.
 
 ---
 
@@ -353,3 +464,6 @@ Unlike the known deterministic LTF preamble, a single 16-sample CP correlates un
 | **Demapping & Viterbi Metric** | (1) Hard-decision Hamming; (2) Unweighted ZF soft LLR; (3) CSI-weighted (`\|H\|^2`) soft Max-Log LLR | Multipath & AWGN BER (High), complexity (Medium) | **Soft Max-Log LLR + CSI `\|H[k]\|^2` weighting** | Delivers $\approx 2\text{ dB}$ AWGN gain across BPSK/QPSK/64-QAM and $>4\text{ dB}$ deep-null gain over hard Viterbi while eliminating unweighted ZF's `0.0419` error floor (`fig9_decoder_viterbi_verification`). |
 | **`DATA` Viterbi Traceback** | (1) Always terminate at state `0` (`terminated=True`); (2) Terminate `SIGNAL` at state `0`, `DATA` at `argmax(path_metrics)` (`terminated=False`) | End-of-packet bit accuracy (High), standard compliance (High) | **`terminated=True` for `SIGNAL`; `terminated=False` for `DATA`** | `SIGNAL` ends on 6 zero tail bits, whereas `DATA` appends scrambled `PAD` bits after the 6 tail bits—leaving the encoder in a non-zero final state. |
 | **Scrambler Seed Recovery** | (1) Hardcoded `0b1011101` seed; (2) Blind 7-step backward LFSR recovery from first 7 zero-`SERVICE` bits | Interoperability with arbitrary TX seeds (High), complexity (Low) | **Blind 7-step backward LFSR recovery (`seed == 0` fallback)** | Recovers all 127 valid IEEE 802.11a scrambler seeds (`1..127`) automatically with zero side-channel knowledge and guards against all-zero corruption. |
+| **Integrated FFT/LTF Backoff Alignment (`cp_offset`)** | (1) Hardcode `cp_offset = 16` only; (2) Configurable `cp_offset` $\in [0, 16]$ applied identically to LTF $\text{GI}_2$ and OFDM CP | Multipath timing-slip robustness (High), phase-ramp cancellation (High), simplicity (High) | **Configurable `cp_offset` (`16` default) with matched `early_shift = 16 - cp_offset` on LTF** | Keeps zero-phase default at `cp_offset = 16` while letting `cp_offset < 16` absorb small early/late timing slips automatically inside $\widehat{H}[k]$ without an explicit phase-slope corrector (`test_receiver_options_and_ber_upper_bound`). |
+| **`SIGNAL` Header Failure Policy & BER Accounting** | (1) Decode `DATA` with guessed defaults; (2) Abort cleanly (`signal_valid = False`) and count missed/invalid packets as `50%` bit errors in end-to-end BER | Receiver robustness (High), unbiased low-SNR BER reporting (High) | **Fail-fast abort on invalid `SIGNAL` + `50%` bit-error accounting in §5.2 BER** | Prevents decoding random noise when `RATE`/`LENGTH` are corrupted and avoids artificially optimistic low-SNR BER from silently dropping failed packets (`fig11_phase2_ber_vs_snr`). |
+| **Zero-Error BER Confidence Reporting** | (1) Report `BER = 0` or omit point from log plot; (2) Report exact one-sided 95% binomial upper bound `1 - 0.05^(1/N)` | Statistical rigor (High), compliance with CIE 478 §5.2 (High) | **Exact 95% binomial UCB (`ber_upper_bound(N, 0.95)`) plotted as open `▼`** | Quantifies statistical certainty rigorously (`< 5.99e-5` at `50,000` bits; `< 3.74e-5` at `80,000` bits) instead of making unsupported zero-BER claims (`fig11_phase2_ber_vs_snr`). |

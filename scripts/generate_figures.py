@@ -60,6 +60,7 @@ from ofdm.equalizer import (
     track_pilot_phase,
 )
 from ofdm.preamble import generate_ltf, generate_preamble, generate_stf
+from ofdm.receiver import ber_upper_bound, receive_packet
 from ofdm.sync import (
     acquire_ltf_timing,
     compensate_cfo,
@@ -1962,6 +1963,456 @@ def make_decoder_verification_figure(out_path: Path) -> dict:
     }
 
 
+def make_phase2_system_tests_figure(out_path: Path) -> dict:
+    """Render Phase II Section 5.1 verification across all 7 required system-level tests."""
+    payload = b"CIE478-PHASE2-SYS-TEST-PAYLOAD-DATA-2026!!" * 2  # 84 bytes
+    rate_mbps = 24  # 16-QAM R=1/2 -> 8 DATA symbols
+    pkt = generate_packet(payload, rate_mbps=rate_mbps, scrambler_seed=0b1011011)
+    p_flat = float(np.mean(np.abs(pkt) ** 2))
+
+    taps_mp = np.array(
+        [0.82, 0.42 * np.exp(-0.8j), 0.28 * np.exp(1.2j), 0.14], dtype=np.complex128
+    )
+    taps_mp /= np.linalg.norm(taps_mp)
+    pkt_mp = apply_multipath(pkt, taps_mp)
+    p_mp = float(np.mean(np.abs(pkt_mp) ** 2))
+
+    # Define the 7 required CIE 478 §5.1 tests (+ 6b Multipath extension)
+    scenarios = [
+        ("T1\nIdeal", 0, 0.0, None, False, 501),
+        ("T2\nAWGN\n15 dB", 0, 0.0, 15.0, False, 502),
+        ("T3\nTiming\nd0=250", 250, 0.0, None, False, 503),
+        ("T4\nCFO\n+250k", 0, 250_000.0, None, False, 504),
+        ("T5\nTiming\n+CFO", 195, -280_000.0, None, False, 505),
+        ("T6a\nAWGN+T\n+CFO", 220, 240_000.0, 15.0, False, 506),
+        ("T6b\n+4-Tap\nMultipath", 220, 240_000.0, 18.0, True, 507),
+        ("T7\nBoundary\n+590k", 180, 590_000.0, 18.0, False, 508),
+    ]
+
+    rows = []
+    const_t6b = None
+    const_t7 = None
+    const_uncomp = None
+
+    data_bins = DATA_SUBCARRIERS % N_FFT
+    pilot_bins = PILOT_SUBCARRIERS % N_FFT
+
+    def _extract_constellation(rx_sig: np.ndarray, res) -> np.ndarray:
+        """Re-extract equalized + pilot-tracked 16-QAM data points for plotting."""
+        rx_c = compensate_cfo(rx_sig, res.coarse_cfo_hz)
+        rx_f = compensate_cfo(rx_c, res.fine_cfo_hz)
+        h_d = res.h_est[data_bins]
+        h_p = res.h_est[pilot_bins]
+        pw = np.abs(h_p) ** 2
+        n_syms = math.ceil((16 + 8 * res.length_bytes + 6) / RATE_PARAMS[res.rate_mbps]["n_dbps"])
+        pts = []
+        for m in range(n_syms):
+            s0 = res.sig_start_idx + (m + 1) * N_SYM
+            _, yd, yp = remove_cp_and_fft(rx_f[s0 : s0 + N_SYM])
+            corr_d, _ = track_pilot_phase(equalize_zf(yd, h_d), equalize_zf(yp, h_p), m + 1, pilot_weights=pw)
+            pts.append(corr_d)
+        return np.concatenate(pts)
+
+    for label, d0, cfo_hz, snr_db, use_mp, seed in scenarios:
+        base = pkt_mp if use_mp else pkt
+        p_sig = p_mp if use_mp else p_flat
+        rx_clean = apply_timing_offset(base, leading_zeros=d0, trailing_zeros=120)
+        if cfo_hz != 0.0:
+            rx_clean = apply_cfo(rx_clean, cfo_hz=cfo_hz, phase_rad=0.5)
+
+        n_trials = 30 if snr_db is not None else 1
+        rng_sc = np.random.default_rng(seed)
+        c_errs_sc, f_errs_sc, stf_offs_sc, t1_errs_sc, cp_errs_sc = [], [], [], [], []
+        ok_sc = 0
+        t1_true = d0 + 160 + N_GI2
+        sig_true = d0 + 320
+
+        for tr in range(n_trials):
+            rx = (
+                apply_awgn(rx_clean, snr_db=snr_db, rng=rng_sc, signal_power=p_sig)
+                if snr_db is not None
+                else rx_clean
+            )
+            res = receive_packet(rx)
+            c_errs_sc.append(abs(cfo_hz - res.coarse_cfo_hz) if res.coarse_cfo_hz is not None else float("nan"))
+            f_errs_sc.append(abs(cfo_hz - res.total_cfo_hz) if res.total_cfo_hz is not None else float("nan"))
+            stf_offs_sc.append((res.stf_start_idx - d0) if res.stf_start_idx is not None else 0)
+            t1_errs_sc.append((res.t1_idx - t1_true) if res.t1_idx is not None else 0)
+            cp_errs_sc.append((res.cp_sym_start_idx - sig_true) if res.cp_sym_start_idx is not None else 0)
+            if res.psdu == payload:
+                ok_sc += 1
+            if tr == 0:
+                if label.startswith("T6b"):
+                    const_t6b = _extract_constellation(rx, res)
+                    raw_pts = []
+                    for m in range(3):
+                        s0 = sig_true + (m + 1) * N_SYM
+                        _, yd, _ = remove_cp_and_fft(rx[s0 : s0 + N_SYM])
+                        raw_pts.append(yd)
+                    const_uncomp = np.concatenate(raw_pts)
+                elif label.startswith("T7"):
+                    const_t7 = _extract_constellation(rx, res)
+
+        rows.append(
+            {
+                "label": label,
+                "d0": d0,
+                "cfo_hz": cfo_hz,
+                "snr_db": snr_db,
+                "multipath": use_mp,
+                "n_trials": n_trials,
+                "stf_offset": float(np.mean(stf_offs_sc)),
+                "t1_err": float(np.max(np.abs(t1_errs_sc))),
+                "cp_err": float(np.max(np.abs(cp_errs_sc))),
+                "coarse_err_hz": float(np.sqrt(np.mean(np.square(c_errs_sc)))),
+                "total_err_hz": float(np.sqrt(np.mean(np.square(f_errs_sc)))),
+                "pass_pct": 100.0 * ok_sc / n_trials,
+                "psdu_match": ok_sc == n_trials,
+            }
+        )
+
+    # Panel D: Test 7 Boundary Sweep (500..670 kHz @ 18 dB AWGN, 30 packets/point)
+    cfo_sweep_khz = np.array([500, 540, 570, 590, 600, 610, 620, 625, 635, 650, 670], dtype=float)
+    psr_pct = []
+    rng_sw = np.random.default_rng(5700)
+    pkt_sw = generate_packet(b"BOUNDARY-SWEEP-TEST-24MBPS!", rate_mbps=24)
+    p_sw = float(np.mean(np.abs(pkt_sw) ** 2))
+    rx_pad_sw = apply_timing_offset(pkt_sw, leading_zeros=150, trailing_zeros=100)
+    for fk in cfo_sweep_khz:
+        ok_cnt = 0
+        rx_cfo_sw = apply_cfo(rx_pad_sw, cfo_hz=fk * 1e3)
+        for _ in range(30):
+            rx_n = apply_awgn(rx_cfo_sw, snr_db=18.0, rng=rng_sw, signal_power=p_sw)
+            r = receive_packet(rx_n)
+            if r.psdu == b"BOUNDARY-SWEEP-TEST-24MBPS!":
+                ok_cnt += 1
+        psr_pct.append(100.0 * ok_cnt / 30.0)
+
+    # Render 2x2 Figure 10
+    fig, axes = plt.subplots(2, 2, figsize=(13.6, 8.6))
+    fig.suptitle(
+        "Phase II Section 5.1: Integrated 802.11a Receiver Across All 7 Required System-Level Tests (24 Mbps 16-QAM)",
+        fontsize=12.2,
+        fontweight="bold",
+    )
+    ax_a, ax_b, ax_c, ax_d = axes.flat
+
+    labels = [r["label"] for r in rows]
+    x = np.arange(len(rows))
+
+    # Panel A: Timing Consistency (STF coarse trigger vs exact LTF T1 & CP errors)
+    stf_offs = [r["stf_offset"] for r in rows]
+    t1_errs = [r["t1_err"] for r in rows]
+    cp_errs = [r["cp_err"] for r in rows]
+    ax_a.bar(x - 0.25, stf_offs, width=0.28, color="#ff7f0e", alpha=0.85, label="Stage 1 STF Offset (stf_start - d0)")
+    ax_a.plot(x, t1_errs, "o-", color="#1f77b4", linewidth=2.0, markersize=7, label="Stage 3 LTF T1 Error (0 samples all tests)")
+    ax_a.plot(x + 0.12, cp_errs, "s--", color="#2ca02c", linewidth=1.6, markersize=6, label="Stage 7 CP Timing Error (0 samples all tests)")
+    ax_a.axhline(0.0, color="#555555", linewidth=0.9, linestyle=":")
+    ax_a.set_title("Timing Handoff & Stage Consistency (All 8 Cases: 100% PSDU Match)")
+    ax_a.set_xticks(x)
+    ax_a.set_xticklabels(labels, fontsize=7.6)
+    ax_a.set_ylabel("Timing Error vs. Ground Truth (samples)")
+    ax_a.set_ylim(-24, 15)
+    ax_a.grid(True, axis="y", alpha=0.25)
+    ax_a.legend(loc="upper right", fontsize=7.5)
+
+    # Panel B: Coarse vs Coarse+Fine RMS Residual CFO (30 trials for AWGN cases)
+    c_errs = [max(r["coarse_err_hz"], 1e-2) for r in rows]
+    f_errs = [max(r["total_err_hz"], 1e-2) for r in rows]
+    w = 0.34
+    ax_b.bar(x - w / 2, c_errs, width=w, color="#ff7f0e", label="Coarse CFO RMS Error (Hz)")
+    ax_b.bar(x + w / 2, f_errs, width=w, color="#1f77b4", label="Coarse + Fine RMS Error (Hz)")
+    ax_b.set_yscale("log")
+    ax_b.set_ylim(5e-3, 3e4)
+    ax_b.axhline(1e-2, color="#999999", linestyle=":", linewidth=0.9)
+    ax_b.text(1.75, 2.2e-2, "Noiseless cases: exact (< 1e-5 Hz)", fontsize=7.6, color="#555555")
+    ax_b.set_title("RMS Residual CFO Across System Tests 1–7 (30 Trials/AWGN Case)")
+    ax_b.set_xticks(x)
+    ax_b.set_xticklabels(labels, fontsize=7.6)
+    ax_b.set_ylabel("Residual CFO Error (Hz, log scale)")
+    ax_b.grid(True, which="both", axis="y", alpha=0.25)
+    ax_b.legend(loc="upper left", fontsize=7.8)
+
+    # Panel C: Equalized 16-QAM Constellation Recovery (T6b Multipath & T7 +590 kHz)
+    ax_c.scatter(const_uncomp.real, const_uncomp.imag, s=12, alpha=0.32, color="#d62728", label="Raw Uncompensated RX (T6b)")
+    ax_c.scatter(const_t6b.real, const_t6b.imag, s=12, alpha=0.65, color="#1f77b4", label="Recovered T6b (MP+Delay+240k+18dB)")
+    ax_c.scatter(const_t7.real, const_t7.imag, s=10, alpha=0.55, color="#2ca02c", marker="^", label="Recovered T7 (+590 kHz Boundary, 18dB)")
+    ideal_16 = map_bits_to_symbols(
+        np.array([(v >> (3 - b)) & 1 for v in range(16) for b in range(4)], dtype=np.uint8),
+        "16-QAM",
+    )
+    ax_c.scatter(ideal_16.real, ideal_16.imag, s=68, marker="+", linewidths=1.5, color="black", zorder=5, label="Ideal 16-QAM")
+    ax_c.set_title("End-to-End 24 Mbps 16-QAM Constellation Recovery")
+    ax_c.set_xlabel("In-Phase (I)")
+    ax_c.set_ylabel("Quadrature (Q)")
+    ax_c.set_xlim(-1.55, 1.55)
+    ax_c.set_ylim(-1.45, 1.98)
+    ax_c.set_aspect("equal")
+    ax_c.grid(True, alpha=0.25)
+    ax_c.legend(loc="upper center", fontsize=7.2, ncol=2)
+
+    # Panel D: Test 7 Boundary Stress Sweep (500..670 kHz @ 18 dB AWGN)
+    ax_d.plot(cfo_sweep_khz, psr_pct, "o-", color="#1f77b4", linewidth=2.0, markersize=6, label="Full Receiver Packet Success Rate (%)")
+    ax_d.axvline(625.0, color="#d62728", linestyle="--", linewidth=1.6, label="Coarse CFO Wrap Limit (+625 kHz)")
+    ax_d.axvspan(625.0, 675.0, color="#d62728", alpha=0.10, label="Aliased Region (Coarse Wraps -> Fails)")
+    ax_d.set_title("Test 7 Boundary Stress: Packet Success vs. CFO (18 dB AWGN, 30 Pkts/Pt)")
+    ax_d.set_xlabel("Applied Carrier Frequency Offset (kHz)")
+    ax_d.set_ylabel("Exact PSDU Recovery Rate (%)")
+    ax_d.set_xlim(495, 675)
+    ax_d.set_ylim(-5, 112)
+    ax_d.grid(True, alpha=0.25)
+    ax_d.legend(loc="lower left", fontsize=7.8)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "rows": rows,
+        "cfo_sweep_khz": cfo_sweep_khz.tolist(),
+        "psr_pct": psr_pct,
+    }
+
+
+def make_phase2_ber_figure(out_path: Path) -> dict:
+    """Render Phase II Section 5.2 end-to-end BER vs. SNR with 95% confidence upper bounds."""
+    payload_bytes = 125  # 1,000 payload bits per packet
+    bits_per_pkt = payload_bytes * 8
+    d0 = 180
+    cfo_hz = 240_000.0
+    data_bins = DATA_SUBCARRIERS % N_FFT
+    pilot_bins = PILOT_SUBCARRIERS % N_FFT
+
+    def _bit_errors(tx_bytes: bytes, rx_bytes: bytes | None) -> int:
+        if rx_bytes is None or len(rx_bytes) != len(tx_bytes):
+            return bits_per_pkt // 2  # Missed / dropped packet counted as 50% bit error
+        a = np.frombuffer(tx_bytes, dtype=np.uint8)
+        b = np.frombuffer(rx_bytes, dtype=np.uint8)
+        return int(np.unpackbits(np.bitwise_xor(a, b)).sum())
+
+    def _run_awgn_sync(rate_mbps: int, snrs_db: list[float], n_pkts: int, seed: int, taps: np.ndarray | None = None) -> list[dict]:
+        rng = np.random.default_rng(seed)
+        records = []
+        for snr_db in snrs_db:
+            total_bits = n_pkts * bits_per_pkt
+            total_errs = 0
+            det_ok = 0
+            hdr_ok = 0
+            for _ in range(n_pkts):
+                pay = rng.bytes(payload_bytes)
+                s_seed = int(rng.integers(1, 128))
+                pkt = generate_packet(pay, rate_mbps=rate_mbps, scrambler_seed=s_seed)
+                tx_ch = apply_multipath(pkt, taps) if taps is not None else pkt
+                p_sig = float(np.mean(np.abs(tx_ch) ** 2))
+                rx = apply_timing_offset(tx_ch, leading_zeros=d0, trailing_zeros=100)
+                rx = apply_cfo(rx, cfo_hz=cfo_hz, phase_rad=float(rng.uniform(0.0, 2.0 * np.pi)))
+                rx = apply_awgn(rx, snr_db=snr_db, rng=rng, signal_power=p_sig)
+                res = receive_packet(rx)
+                if res.detected:
+                    det_ok += 1
+                if res.signal_valid and res.psdu is not None and len(res.psdu) == payload_bytes:
+                    hdr_ok += 1
+                    total_errs += _bit_errors(pay, res.psdu)
+                else:
+                    total_errs += bits_per_pkt // 2
+            ucb = ber_upper_bound(total_bits, confidence=0.95)
+            records.append(
+                {
+                    "snr_db": float(snr_db),
+                    "num_bits": total_bits,
+                    "bit_errors": total_errs,
+                    "ber": total_errs / total_bits,
+                    "ucb95": ucb,
+                    "is_upper_bound": total_errs == 0,
+                    "det_pct": 100.0 * det_ok / n_pkts,
+                    "hdr_pct": 100.0 * hdr_ok / n_pkts,
+                }
+            )
+        return records
+
+    def _run_ideal_sync_ref(rate_mbps: int, snrs_db: list[float], n_pkts: int, seed: int) -> list[dict]:
+        """Perfect-timing, zero-CFO reference using identical LTF estimation, equalization & decoder."""
+        rng = np.random.default_rng(seed)
+        params = RATE_PARAMS[rate_mbps]
+        n_data_syms = math.ceil((16 + 8 * payload_bytes + 6) / params["n_dbps"])
+        records = []
+        for snr_db in snrs_db:
+            total_bits = n_pkts * bits_per_pkt
+            total_errs = 0
+            for _ in range(n_pkts):
+                pay = rng.bytes(payload_bytes)
+                s_seed = int(rng.integers(1, 128))
+                pkt = generate_packet(pay, rate_mbps=rate_mbps, scrambler_seed=s_seed)
+                p_sig = float(np.mean(np.abs(pkt) ** 2))
+                rx = apply_awgn(pkt, snr_db=snr_db, rng=rng, signal_power=p_sig)
+                h_est, _ = estimate_channel_ltf(rx[192:256], rx[256:320])
+                h_d = h_est[data_bins]
+                h_p = h_est[pilot_bins]
+                csi = np.abs(h_d) ** 2
+                pw = np.abs(h_p) ** 2
+                chunks = []
+                for m in range(n_data_syms):
+                    s0 = 320 + (m + 1) * N_SYM
+                    _, yd, yp = remove_cp_and_fft(rx[s0 : s0 + N_SYM])
+                    cd, _ = track_pilot_phase(equalize_zf(yd, h_d), equalize_zf(yp, h_p), m + 1, pilot_weights=pw)
+                    chunks.append(demap_symbols_soft(cd, params["modulation"], csi_weights=csi))
+                deint = deinterleave(np.concatenate(chunks), params["n_bpsc"], params["n_cbps"])
+                dec = viterbi_decode(deint, coding_rate=params["coding_rate"], soft=True, terminated=False)
+                psdu, _ = recover_psdu(dec, length_bytes=payload_bytes)
+                total_errs += _bit_errors(pay, psdu)
+            records.append(
+                {
+                    "snr_db": float(snr_db),
+                    "num_bits": total_bits,
+                    "bit_errors": total_errs,
+                    "ber": total_errs / total_bits,
+                    "ucb95": ber_upper_bound(total_bits, confidence=0.95),
+                    "is_upper_bound": total_errs == 0,
+                }
+            )
+        return records
+
+    def _run_rayleigh_sync(snrs_db: list[float], n_pkts: int, seed: int) -> list[dict]:
+        """5-tap Rayleigh 50 ns NLOS indoor channel sweep through full blind receiver."""
+        rng = np.random.default_rng(seed)
+        records = []
+        for snr_db in snrs_db:
+            total_bits = n_pkts * bits_per_pkt
+            errs = 0
+            det_ok = 0
+            hdr_ok = 0
+            for _ in range(n_pkts):
+                pay = rng.bytes(payload_bytes)
+                s_seed = int(rng.integers(1, 128))
+                pkt = generate_packet(pay, rate_mbps=12, scrambler_seed=s_seed)
+                p_tx = float(np.mean(np.abs(pkt) ** 2))
+                h_ray = generate_rayleigh_taps(5, rms_delay_ns=50.0, fs=FS, rng=rng, normalize_energy=False)
+                mp = apply_multipath(pkt, h_ray)
+                rx = apply_timing_offset(mp, leading_zeros=d0, trailing_zeros=100)
+                rx = apply_cfo(rx, cfo_hz=cfo_hz, phase_rad=float(rng.uniform(0.0, 2.0 * np.pi)))
+                rx = apply_awgn(rx, snr_db=snr_db, rng=rng, signal_power=p_tx)
+
+                res = receive_packet(rx)
+                if res.detected:
+                    det_ok += 1
+                if res.signal_valid and res.psdu is not None and len(res.psdu) == payload_bytes:
+                    hdr_ok += 1
+                    errs += _bit_errors(pay, res.psdu)
+                else:
+                    errs += bits_per_pkt // 2
+
+            records.append(
+                {
+                    "snr_db": float(snr_db),
+                    "num_bits": total_bits,
+                    "bit_errors": errs,
+                    "ber": errs / total_bits,
+                    "ucb95": ber_upper_bound(total_bits, confidence=0.95),
+                    "is_upper_bound": errs == 0,
+                    "det_pct": 100.0 * det_ok / n_pkts,
+                    "hdr_pct": 100.0 * hdr_ok / n_pkts,
+                }
+            )
+        return records
+
+    n_awgn_pkts = 50  # 50,000 bits per SNR point (95% UCB = 5.99e-5)
+    n_ray_pkts = 80   # 80,000 bits per SNR point (95% UCB = 3.74e-5)
+
+    r6 = _run_awgn_sync(6, [0, 1, 2, 3, 4, 6], n_awgn_pkts, seed=5206)
+    r12 = _run_awgn_sync(12, [2, 3, 4, 5, 6, 8, 10], n_awgn_pkts, seed=5212)
+    r24 = _run_awgn_sync(24, [6, 7, 8, 9, 10, 12, 14], n_awgn_pkts, seed=5224)
+    r54 = _run_awgn_sync(54, [12, 13, 14, 15, 16, 17, 18, 20], n_awgn_pkts, seed=5254)
+    r24_ideal = _run_ideal_sync_ref(24, [6, 7, 8, 9, 10, 12, 14], n_awgn_pkts, seed=5299)
+
+    taps_mp = np.array([0.82, 0.42 * np.exp(-0.8j), 0.28 * np.exp(1.2j), 0.14], dtype=np.complex128)
+    taps_mp /= np.linalg.norm(taps_mp)
+    r12_mp = _run_awgn_sync(12, [2, 4, 5, 6, 7, 8, 10, 12], n_awgn_pkts, seed=5312, taps=taps_mp)
+    r12_ray = _run_rayleigh_sync([4, 6, 8, 10, 12, 14, 16, 18, 22], n_ray_pkts, seed=5412)
+
+    def _plot_ber_curve(ax, records: list[dict], color: str, label: str, marker: str = "o", ls: str = "-") -> None:
+        xs_nz, ys_nz = [], []
+        xs_ub, ys_ub = [], []
+        for idx, rec in enumerate(records):
+            if rec["is_upper_bound"]:
+                xs_ub.append(rec["snr_db"])
+                ys_ub.append(rec["ucb95"])
+                if idx > 0 and not records[idx - 1]["is_upper_bound"]:
+                    ax.semilogy(
+                        [records[idx - 1]["snr_db"], rec["snr_db"]],
+                        [records[idx - 1]["ber"], rec["ucb95"]],
+                        linestyle=":",
+                        color=color,
+                        linewidth=1.4,
+                        alpha=0.85,
+                    )
+            else:
+                xs_nz.append(rec["snr_db"])
+                ys_nz.append(rec["ber"])
+        if xs_nz:
+            ax.semilogy(xs_nz, ys_nz, marker=marker, linestyle=ls, color=color, linewidth=2.0, markersize=5.5, label=label)
+        if xs_ub:
+            ax.semilogy(xs_ub, ys_ub, marker="v", linestyle="None", color=color, markerfacecolor="white", markeredgewidth=1.6, markersize=7.8, zorder=5)
+
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(13.8, 6.2))
+    fig.suptitle(
+        "Phase II Section 5.2: Full Integrated 802.11a Receiver BER vs. SNR (d0 = 180, CFO = +240 kHz, Random Phase)",
+        fontsize=11.8,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Panel A: Multi-rate AWGN + Combined Sync Impairments
+    _plot_ber_curve(ax_l, r6, "#1f77b4", "6 Mbps (BPSK R=1/2) — Full Blind RX", marker="o")
+    _plot_ber_curve(ax_l, r12, "#2ca02c", "12 Mbps (QPSK R=1/2) — Full Blind RX", marker="s")
+    _plot_ber_curve(ax_l, r24, "#ff7f0e", "24 Mbps (16-QAM R=1/2) — Full Blind RX", marker="^")
+    _plot_ber_curve(ax_l, r54, "#d62728", "54 Mbps (64-QAM R=3/4) — Full Blind RX", marker="D")
+    _plot_ber_curve(ax_l, r24_ideal, "#555555", "24 Mbps Ideal-Sync Ref (no d0/CFO)", marker="x", ls="--")
+
+    ucb_50k = ber_upper_bound(n_awgn_pkts * bits_per_pkt, 0.95)
+    ax_l.axhline(ucb_50k, color="#666666", linestyle=":", linewidth=1.1, label=f"95% UCB line (N=50k: {ucb_50k:.2e})")
+    ax_l.plot([], [], marker="v", linestyle="None", color="black", markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, label="Open triangle: 95% UCB (0 errors)")
+
+    ax_l.set_title("Multi-Rate Waterfall (AWGN + Timing + CFO, 50,000 bits/SNR)")
+    ax_l.set_xlabel("Active-Packet Time-Domain SNR (dB)")
+    ax_l.set_ylabel("Effective End-to-End Bit Error Rate (BER)")
+    ax_l.set_xlim(-0.6, 20.8)
+    ax_l.set_ylim(2.2e-5, 1.15)
+    ax_l.grid(True, which="both", alpha=0.25)
+    ax_l.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.6, frameon=True)
+
+    # Panel B: Channel Impact at 12 Mbps QPSK R=1/2
+    _plot_ber_curve(ax_r, r12, "#2ca02c", "Flat AWGN + Sync (50k bits/SNR)", marker="s")
+    _plot_ber_curve(ax_r, r12_mp, "#1f77b4", "4-Tap Fixed Multipath + Sync (50k bits/SNR)", marker="o")
+    _plot_ber_curve(ax_r, r12_ray, "#d62728", "5-Tap Rayleigh 50 ns NLOS + Sync (80k bits/SNR)", marker="^")
+
+    ucb_80k = ber_upper_bound(n_ray_pkts * bits_per_pkt, 0.95)
+    ax_r.axhline(ucb_50k, color="#2ca02c", linestyle=":", linewidth=1.0, alpha=0.7, label=f"95% UCB (N=50k: {ucb_50k:.2e})")
+    ax_r.axhline(ucb_80k, color="#d62728", linestyle=":", linewidth=1.0, alpha=0.7, label=f"95% UCB (N=80k: {ucb_80k:.2e})")
+    ax_r.plot([], [], marker="v", linestyle="None", color="black", markerfacecolor="white", markeredgewidth=1.5, markersize=7.5, label="Open triangle: 95% UCB (0 errors)")
+
+    ax_r.set_title("Channel Impact Through Full Blind RX (12 Mbps QPSK R=1/2)")
+    ax_r.set_xlabel("Active-Packet Average SNR (dB)")
+    ax_r.set_ylabel("Effective End-to-End Bit Error Rate (BER)")
+    ax_r.set_xlim(1.4, 22.8)
+    ax_r.set_ylim(2.2e-5, 1.15)
+    ax_r.grid(True, which="both", alpha=0.25)
+    ax_r.legend(loc="upper center", bbox_to_anchor=(0.5, -0.15), ncol=2, fontsize=7.6, frameon=True)
+
+    fig.tight_layout(rect=[0.0, 0.04, 1.0, 0.95])
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+    return {
+        "r6": r6,
+        "r12": r12,
+        "r24": r24,
+        "r54": r54,
+        "r24_ideal": r24_ideal,
+        "r12_mp": r12_mp,
+        "r12_ray": r12_ray,
+    }
+
+
 def main() -> None:
     fig_dir = ROOT / "docs" / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
@@ -1987,6 +2438,8 @@ def main() -> None:
     s_cp = make_cp_symbol_timing_figure(fig_dir / "fig8_cp_symbol_timing.png")
     s_eq = make_equalizer_verification_figure(fig_dir / "fig8_channel_est_and_equalization.png")
     s_dec = make_decoder_verification_figure(fig_dir / "fig9_decoder_viterbi_verification.png")
+    s_sys = make_phase2_system_tests_figure(fig_dir / "fig10_phase2_system_tests.png")
+    s_ber = make_phase2_ber_figure(fig_dir / "fig11_phase2_ber_vs_snr.png")
 
     print("Generated figures in", fig_dir)
     print("\n--- Sweep 1: window_len L (gamma=0.40, K=16) ---")
@@ -2046,6 +2499,18 @@ def main() -> None:
     print("AWGN 54 Mbps Hard/Soft @10,12,14 dB:", [(round(s_dec["b54_h"][i], 5), round(s_dec["b54_s"][i], 5)) for i in (6, 7, 8)])
     for i, s_val in enumerate(s_dec["snrs_mp"]):
         print(f"Null 24 Mbps SNR={s_val:4.1f} dB | ZF-Hard={s_dec['mp_zf_hard'][i]:.5f} | MMSE-Hard={s_dec['mp_mmse_hard'][i]:.5f} | ZF-Soft={s_dec['mp_zf_soft'][i]:.5f} | ZF-CSI-Soft={s_dec['mp_zf_csi'][i]:.5f}")
+    print("\n--- Phase II Section 5.1: 7 System-Level Tests ---")
+    for r in s_sys["rows"]:
+        lbl = r["label"].replace("\n", " ")
+        print(f"{lbl:22s} | stf_off={r['stf_offset']:+5.1f} | max_t1_err={r['t1_err']:.0f} | max_cp_err={r['cp_err']:.0f} | coarse_rms={r['coarse_err_hz']:.2f} Hz | total_rms={r['total_err_hz']:.2f} Hz | pass={r['pass_pct']:.1f}%")
+    print("Boundary sweep (kHz -> PSR%):", list(zip([int(x) for x in s_sys["cfo_sweep_khz"]], [round(p, 1) for p in s_sys["psr_pct"]])))
+    print("\n--- Phase II Section 5.2: Full Receiver BER vs. SNR ---")
+    for name, recs in s_ber.items():
+        print(f"Curve: {name}")
+        for rec in recs:
+            tag = f"< {rec['ucb95']:.2e} (95% UCB)" if rec["is_upper_bound"] else f"{rec['ber']:.4e}"
+            hdr = f" | hdr={rec['hdr_pct']:5.1f}%" if "hdr_pct" in rec else ""
+            print(f"  SNR={rec['snr_db']:4.1f} dB | bits={rec['num_bits']:6d} | errs={rec['bit_errors']:5d} | BER={tag}{hdr}")
 
 
 if __name__ == "__main__":
